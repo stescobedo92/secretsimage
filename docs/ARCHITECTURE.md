@@ -1,112 +1,23 @@
 # Architecture
 
-## Design principles
+## Capture and publication
 
-1. **Fail closed.** If OCR or redaction fails, the image is left untouched
-   and the failure is surfaced (exit code / watch event / audit log). The
-   tool never silently passes an unprocessed image off as clean.
-2. **Secrets never leave the image.** Findings and audit logs carry only a
-   kind, a bounding box and a length — never the matched text. Temporary
-   OCR files are created by the tool, in the system temp directory, and
-   deleted immediately.
-3. **Solid fill only.** Blur and pixelation are partially reversible and
-   are never used. Re-encoding from raw pixels also drops all input
-   metadata (EXIF, text chunks) by construction.
-4. **Minimal dependencies.** C++23 standard library plus vendored
-   public-domain stb headers for PNG/JPEG/BMP. Tesseract runs as an
-   external process behind an interface, so no OCR library is linked.
+`capture` and the global shortcut use Qt to snapshot the screen into memory. A region selector crops the snapshot, then releases the full frame. The reviewer sees the automatically masked pixels, can add solid rectangles, and controls each save or clipboard copy. AppKit, Win32 and the Qt Linux clipboard backend publish the approved pixels. On X11 the owning application serves clipboard requests until the paste completes.
 
-## Components
+Optional observation through `IClipboard` uses the OS change counter where one exists and pixel fingerprints otherwise. A changed counter discards an obsolete preview. A read or OCR error leaves the change eligible for retry. The observer can present protected pixels but cannot revoke copies made by another application.
 
-```
-apps/cli            secretsimage redact | scan | watch
-apps/gen_synthetic  deterministic test-corpus generator (PR-3/PR-4)
+## Image analysis
 
-secretsimage::core (include/secretsimage, src/)
-  Image             RGBA8 buffer, stb-backed decode/encode, solid fill
-  IOcrEngine        OCR abstraction
-    TesseractCliOcrEngine   runs `tesseract ... tsv`, parses word boxes
-  detect_secrets    pattern + checksum detection over reconstructed lines
-  redact_image      padded, merged, irreversible solid fill
-  Pipeline          multi-scale OCR -> detect -> fill; file mode + audit
-  AuditRecord       JSON proof of what was covered (no secret values)
-  IClipboard        per-OS clipboard (Win32 / NSPasteboard / X11)
-  ClipboardWatcher  poll -> fingerprint -> redact -> replace -> log
-  Sha256            image fingerprints for the log and loop prevention
-```
+1. Validate container size, frame type and raster dimensions before decoding. Accept static PNG, JPEG and BMP, up to 128 MiB encoded, 32 million pixels and 32,768 pixels per side.
+2. Composite alpha onto white to give OCR, machine-code detection and export the same visible content. ZXing-C++ supplies positions for QR codes and linear or other readable symbols. Payloads stay out of reports.
+3. Launch the configured absolute Tesseract executable directly with a restricted environment and its own install directory as its working directory. Send PNG on standard input and receive TSV on standard output. Each pass has a 30-second deadline and an 8 MiB output limit.
+4. Group word boxes into lines. Match vendor patterns and checksum rules, team identifiers and enabled regional rules. Merge native and upscaled detections while preserving partially overlapping regions. A complete PEM block covers the span from header through footer. A partial block requires review.
+5. Clip and pad rectangles, paint solid pixels and re-encode. JSON audits contain types, positions, lengths, fingerprints and timing. User-supplied file names may appear. Window titles and OCR text are excluded.
 
-## Clipboard interception model
+## Files and documents
 
-There is no supported API to hook "paste" inside Word, Slack, a terminal
-and every other application individually. `secretsimage` instead
-intercepts at the one place all of them share: **the clipboard itself**.
+Validate all batch destinations, including reports, against every source and each other. This includes existing hard links and canonical paths. Stage protected data beside the destination and use atomic replacement. A PDF is read into a bounded buffer and rendered at 144 dpi by Qt PDF. Each page goes through the image pipeline. The writer builds a fresh PDF from sanitized rasters and publishes after the final page succeeds. The document limit is 200 pages and 200 million total rendered pixels.
 
-`watch` mode polls the OS change counter (`GetClipboardSequenceNumber` on
-Windows, `NSPasteboard.changeCount` on macOS, image fingerprinting on
-X11). When a new image appears it is redacted and written back within a
-few hundred milliseconds, so any subsequent paste — into any application —
-delivers the redacted version. The tool recognizes its own write by
-SHA-256 fingerprint and never reprocesses it.
+## Pull requests and releases
 
-For the audit trail the watcher also asks the OS which application is in
-the foreground (process image name + window title on Windows,
-`NSWorkspace.frontmostApplication` on macOS, `_NET_ACTIVE_WINDOW` /
-`WM_CLASS` on X11). This is best-effort metadata for the log line, e.g.
-`REDACTED ... [app: WINWORD.EXE]`; the redaction decision never depends
-on it.
-
-Known limits, by physics rather than by design: polling means an
-application that reads the clipboard within the poll interval (default
-200 ms) after a screenshot could theoretically see the original. The
-watcher is a strong seatbelt, not a kernel-level DLP agent; see
-[SECURITY.md](../SECURITY.md).
-
-## Detection
-
-OCR words arrive as `(text, box, block, paragraph, line)`. The detector
-rebuilds each line, then runs two families of checks:
-
-- **Format patterns** (bounded `std::regex` with cheap prefilters):
-  private-key headers, AWS/GCP/GitHub/Slack token formats, JWTs,
-  `Bearer` values, credentialed URIs, labelled assignments, e-mail.
-- **Validated patterns**: credit cards must pass Luhn, IBANs ISO 13616
-  mod-97, IPv4 octets are range-checked and classified private/public,
-  SSNs must have a valid area/group/serial structure, generic tokens must
-  pass a Shannon-entropy and character-class gate that excludes git SHAs
-  and UUIDs.
-
-OCR noise measured against Tesseract 5.5 drove three robustness layers,
-each covered by tests:
-
-- `=` read as `-` in `Password-...` is accepted only when the value does
-  not look like an ordinary word, so "password-protected" stays untouched.
-- Matches are snapped to whole words and grown across adjacent
-  token-like fragments, because OCR splits long tokens with spaces;
-  vendor-prefixed tokens additionally get single-space-removal variants.
-- The pipeline runs OCR at native scale **and** 2x upscaled, then merges
-  findings — each scale recovers text the other mangles.
-
-A line with at least two semicolons, key-value fragments and a
-password-like key is treated as a connection string and covered whole.
-
-## Redaction and audit
-
-Findings are padded (default 4 px), merged, clipped and painted with one
-solid color; the exact painted boxes are returned and logged. The audit
-record (`*.audit.json`, or JSON lines in watch mode) contains the tool
-version, UTC timestamp, source (`file`/`clipboard`), file *names* only
-(no directories), the foreground application, image dimensions, SHA-256
-of input and output bytes, elapsed time, and the findings/painted boxes.
-
-## Platform notes
-
-| Platform | Clipboard read | Clipboard write | Foreground app |
-|---|---|---|---|
-| Windows | `PNG` format, `CF_DIB(V5)`, `CF_BITMAP` via `GetDIBits` | `CF_DIB` + `PNG` | process image + window title |
-| macOS | `NSPasteboard` PNG, TIFF normalized via `NSImage` | PNG | localized name (no title: needs Accessibility) |
-| Linux/X11 | `CLIPBOARD` selection, `image/png` target | selection ownership, serves `SelectionRequest` | `WM_CLASS` + `_NET_WM_NAME` |
-
-Native Wayland sessions are not yet supported for watch mode (the
-protocol has no global clipboard snooping by design); run under XWayland
-or use file/CI mode. Very large X11 selections using the `INCR` protocol
-report a clear error instead of truncating.
+The PR job checks out the trusted base and reads changed Git objects from the proposed revision. The base scanner and policy run with a read-only job token. Output contains statuses and coordinates. CI on Windows, Linux and macOS builds, tests and exercises the packaged tool. The release job compares the SemVer tag with CMake and the changelog before publishing the archives and SHA-256 sums.

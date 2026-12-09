@@ -1,7 +1,9 @@
 #include "secretsimage/pipeline.hpp"
 
+#include "secretsimage/files.hpp"
+#include <ReadBarcode.h>
 #include <chrono>
-#include <fstream>
+#include <regex>
 #include <vector>
 
 #include "secretsimage/audit.hpp"
@@ -17,53 +19,106 @@ namespace {
         .count();
 }
 
-[[nodiscard]] Result<std::vector<std::uint8_t>> read_bytes(const std::filesystem::path& path) {
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
-    if (!in) return failure(ErrorCode::kIoError, "cannot open input file: " + path.string());
-    const auto end = in.tellg();
-    if (end <= 0) return failure(ErrorCode::kIoError, "input file is empty: " + path.string());
-    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(end));
-    in.seekg(0);
-    if (!in.read(reinterpret_cast<char*>(bytes.data()),
-                 static_cast<std::streamsize>(bytes.size()))) {
-        return failure(ErrorCode::kIoError, "cannot read input file: " + path.string());
+Result<std::vector<Finding>> machine_codes(const Image &image) {
+    std::vector<Finding> findings;
+    ZXing::ImageView view(image.pixels().data(), image.width(), image.height(),
+                          ZXing::ImageFormat::RGBA);
+    auto codes = ZXing::ReadBarcodes(view, ZXing::ReaderOptions().setMaxNumberOfSymbols(255));
+    if (codes.size() >= 255)
+        return failure(ErrorCode::kIndeterminate, "barcode budget exhausted");
+    for (const auto &code : codes) {
+        if (!code.isValid())
+            continue;
+        int left = image.width(), top = image.height(), right = 0, bottom = 0;
+        for (const auto &point : code.position()) {
+            left = std::min(left, point.x);
+            top = std::min(top, point.y);
+            right = std::max(right, point.x);
+            bottom = std::max(bottom, point.y);
+        }
+        const auto kind = code.symbology() == ZXing::BarcodeFormat::QRCode ? SecretKind::kQrCode
+                                                                           : SecretKind::kBarcode;
+        findings.push_back({kind, {left, top, right - left + 1, bottom - top + 1}, 0});
     }
-    return bytes;
+    return findings;
 }
 
 }  // namespace
 
 PipelineResult redact_with_words(Image& image, const OcrResult& ocr, const PipelineOptions& options) {
-    const auto start = std::chrono::steady_clock::now();
-    PipelineResult result;
-    result.findings = detect_secrets(ocr, options.detector);
-    result.painted_boxes = redact_image(image, result.findings, options.redaction);
-    result.elapsed_ms = elapsed_ms_since(start);
-    return result;
+    // Embedders that supply their own words use the same policy and barcode
+    // checks as file, PDF and clipboard callers.
+    class SuppliedWords final : public IOcrEngine {
+      public:
+        explicit SuppliedWords(const OcrResult &words) : words_(words) {}
+        Result<OcrResult> recognize(const Image &, const OcrOptions &) override { return words_; }
+        std::string name() const override { return "supplied"; }
+
+      private:
+        const OcrResult &words_;
+    } engine(ocr);
+    auto single = options;
+    single.ocr.upscale_factor = 1;
+    auto result = redact_with_ocr(image, engine, single);
+    if (!result)
+        throw std::runtime_error(result.error().message);
+    return std::move(*result);
 }
 
-Result<std::vector<Finding>> detect_with_ocr(const Image& image, IOcrEngine& ocr_engine,
-                                             const PipelineOptions& options) {
+Result<std::vector<Finding>> detect_with_ocr(const Image &image, IOcrEngine &ocr_engine,
+                                             const PipelineOptions &options,
+                                             bool *needs_text_review) {
+    for (std::size_t i = 3; i < image.pixels().size(); i += 4) {
+        if (image.pixels()[i] == 255)
+            continue;
+        Image opaque = image;
+        opaque.flatten_on_white();
+        return detect_with_ocr(opaque, ocr_engine, options, needs_text_review);
+    }
     std::vector<int> scales{1};
     if (options.ocr.upscale_factor > 1) scales.push_back(options.ocr.upscale_factor);
-    std::vector<Finding> merged;
+    auto codes = machine_codes(image);
+    if (!codes)
+        return std::unexpected(codes.error());
+    std::vector<Finding> merged = std::move(*codes);
+    bool saw_words = false;
     for (int scale : scales) {
         OcrOptions ocr_options = options.ocr;
         ocr_options.upscale_factor = scale;
         auto ocr = ocr_engine.recognize(image, ocr_options);
         if (!ocr) return std::unexpected(ocr.error());
-        std::vector<Finding> pass = detect_secrets(*ocr, options.detector);
-        merged.insert(merged.end(), pass.begin(), pass.end());
+        ocr->image_width = image.width();
+        ocr->image_height = image.height();
+        saw_words = saw_words || !ocr->words.empty();
+        try {
+            auto pass = detect_secrets(*ocr, options.detector);
+            merged.insert(merged.end(), pass.begin(), pass.end());
+        } catch (const std::regex_error &) {
+            return failure(ErrorCode::kIndeterminate, "a detection rule could not complete");
+        } catch (const std::length_error &) {
+            return failure(ErrorCode::kIndeterminate, "analysis budget exceeded");
+        }
     }
+    if (needs_text_review)
+        *needs_text_review = options.require_text && !saw_words;
+    if (!needs_text_review && options.require_text && !saw_words)
+        return failure(ErrorCode::kIndeterminate, "expected text but OCR recognized no words");
+    if (std::any_of(merged.begin(), merged.end(), [](const Finding &hit) {
+            return hit.kind == SecretKind::kIncompletePrivateKey;
+        }))
+        return failure(ErrorCode::kIndeterminate, "incomplete private-key block requires review");
+    if (merged.size() > 4096)
+        return failure(ErrorCode::kIndeterminate, "too many regions to analyze");
     return dedupe_findings(std::move(merged));
 }
 
-Result<PipelineResult> redact_with_ocr(Image& image, IOcrEngine& ocr_engine,
-                                       const PipelineOptions& options) {
+Result<PipelineResult> redact_with_ocr(Image &image, IOcrEngine &ocr_engine,
+                                       const PipelineOptions &options, bool *needs_text_review) {
     const auto start = std::chrono::steady_clock::now();
-    auto findings = detect_with_ocr(image, ocr_engine, options);
+    auto findings = detect_with_ocr(image, ocr_engine, options, needs_text_review);
     if (!findings) return std::unexpected(findings.error());
     PipelineResult result;
+    image.flatten_on_white();
     result.findings = std::move(*findings);
     result.painted_boxes = redact_image(image, result.findings, options.redaction);
     result.elapsed_ms = elapsed_ms_since(start);
@@ -74,15 +129,12 @@ Result<PipelineResult> redact_file(const std::filesystem::path& input_path,
                                    const std::filesystem::path& output_path,
                                    const std::filesystem::path& report_path,
                                    IOcrEngine& ocr_engine, const PipelineOptions& options) {
-    std::error_code ec;
-    const auto canonical_input = std::filesystem::weakly_canonical(input_path, ec);
-    ec.clear();
-    const auto canonical_output = std::filesystem::weakly_canonical(output_path, ec);
-    if (!canonical_input.empty() && canonical_input == canonical_output) {
-        return failure(ErrorCode::kInvalidArgument,
-                       "output path must differ from input path: the original is never modified");
-    }
-    auto input_bytes = read_bytes(input_path);
+    std::vector<Path> outputs{output_path};
+    if (!report_path.empty())
+        outputs.push_back(report_path);
+    if (auto check = validate_destinations({input_path}, outputs); !check)
+        return std::unexpected(check.error());
+    auto input_bytes = read_bytes(input_path, Image::max_encoded_bytes);
     if (!input_bytes) return std::unexpected(input_bytes.error());
     auto image = Image::decode(*input_bytes);
     if (!image) return std::unexpected(image.error());
@@ -96,25 +148,13 @@ Result<PipelineResult> redact_file(const std::filesystem::path& input_path,
 
     auto encoded = image->encode(format_from_extension(output_path));
     if (!encoded) return std::unexpected(encoded.error());
-    {
-        if (output_path.has_parent_path()) {
-            std::filesystem::create_directories(output_path.parent_path(), ec);
-            if (ec) {
-                return failure(ErrorCode::kIoError,
-                               "cannot create output directory: " + ec.message());
-            }
-        }
-        std::ofstream out(output_path, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            return failure(ErrorCode::kIoError, "cannot open output file: " + output_path.string());
-        }
-        out.write(reinterpret_cast<const char*>(encoded->data()),
-                  static_cast<std::streamsize>(encoded->size()));
-        if (!out) {
-            return failure(ErrorCode::kIoError, "cannot write output file: " + output_path.string());
-        }
-    }
+    StagedOutput output(output_path);
+    if (auto open = output.open(); !open)
+        return std::unexpected(open.error());
+    if (auto written = output.write(*encoded); !written)
+        return std::unexpected(written.error());
 
+    StagedOutput report(report_path);
     if (!report_path.empty()) {
         AuditRecord record;
         record.tool_version = kVersion;
@@ -129,9 +169,20 @@ Result<PipelineResult> redact_file(const std::filesystem::path& input_path,
         record.elapsed_ms = result->elapsed_ms;
         record.findings = result->findings;
         record.painted_boxes = result->painted_boxes;
-        if (auto written = write_audit_json(report_path, record); !written) {
+        const auto json = audit_to_json(record);
+        if (auto opened = report.open(); !opened)
+            return std::unexpected(opened.error());
+        if (auto written =
+                report.write({reinterpret_cast<const std::uint8_t *>(json.data()), json.size()});
+            !written)
             return std::unexpected(written.error());
-        }
+    }
+    if (auto commit = output.commit(); !commit)
+        return std::unexpected(commit.error());
+    if (!report_path.empty()) {
+        if (auto commit = report.commit(); !commit)
+            return failure(ErrorCode::kIoError,
+                           "protected image saved but the audit could not be published");
     }
     return result;
 }

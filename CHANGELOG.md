@@ -6,6 +6,23 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-09
+
+### Added
+
+- Private regional capture with a global shortcut and a local review editor with zoom, permanent manual masks and explicit approval.
+- Versioned project policies, team identifier prefixes and Mexican RFC, CURP and CLABE detection.
+- Local QR and barcode masking, changed-image PR summaries and raster-only multipage PDF export.
+
+### Security
+
+- Replaced automatic clipboard rewriting with private capture. External clipboard observation is opt-in. Stale copies and failed native writes are handled explicitly.
+- Preserved overlapping regions and complete PEM bodies. Incomplete scans, OCR timeouts and missing required text block unattended export.
+- Isolated Tesseract execution with a trusted absolute path and anonymous pipes. Bounded file, image, clipboard, PDF and OCR resource use.
+- Updated image codecs, restricted input to supported static images and flattened transparency before recognition and export.
+- Rejected aliasing paths and colliding batch destinations, staged protected files, surfaced audit errors and removed window titles from audits.
+- Pinned CI actions, restricted release write permission and required real OCR and package smoke tests on all three platforms.
+
 ## [0.1.1] - 2026-11-06
 
 ### Changed

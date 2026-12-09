@@ -28,16 +28,25 @@ std::string wide_to_utf8(const std::wstring& wide) {
 
 struct ClipboardGuard {
     bool opened = false;
-    ClipboardGuard() {
+    HWND owner = nullptr;
+    explicit ClipboardGuard(bool writing = false) {
+        if (writing) {
+            owner = CreateWindowExW(0, L"STATIC", L"secretsimage", 0, 0, 0, 0, 0, HWND_MESSAGE,
+                                    nullptr, GetModuleHandleW(nullptr), nullptr);
+            if (!owner)
+                return;
+        }
         // Another application may hold the clipboard briefly; retry politely
         // instead of failing the interception.
         for (int attempt = 0; attempt < 10 && !opened; ++attempt) {
-            opened = OpenClipboard(nullptr) != FALSE;
+            opened = OpenClipboard(owner) != FALSE;
             if (!opened) std::this_thread::sleep_for(std::chrono::milliseconds(30));
         }
     }
     ~ClipboardGuard() {
         if (opened) CloseClipboard();
+        if (owner)
+            DestroyWindow(owner);
     }
     ClipboardGuard(const ClipboardGuard&) = delete;
     ClipboardGuard& operator=(const ClipboardGuard&) = delete;
@@ -51,16 +60,23 @@ Result<std::optional<Image>> image_from_dib(HANDLE handle) {
         ~Unlock() { GlobalUnlock(handle); }
     } unlock{handle};
 
+    const auto available = GlobalSize(handle);
+    if (available < sizeof(BITMAPINFOHEADER) || available > Image::max_encoded_bytes)
+        return failure(ErrorCode::kClipboardError, "invalid clipboard DIB size");
     const auto* info = static_cast<const BITMAPINFO*>(raw);
     const BITMAPINFOHEADER& header = info->bmiHeader;
-    if (header.biSize < sizeof(BITMAPINFOHEADER) || header.biPlanes != 1 ||
-        header.biCompression != BI_RGB || (header.biBitCount != 24 && header.biBitCount != 32)) {
+    if (header.biSize < sizeof(BITMAPINFOHEADER) || header.biSize > available ||
+        header.biClrUsed != 0 || header.biPlanes != 1 || header.biCompression != BI_RGB ||
+        (header.biBitCount != 24 && header.biBitCount != 32)) {
         return failure(ErrorCode::kClipboardError,
                        "clipboard DIB format is not supported (expected 24/32 bpp BI_RGB)");
     }
     const int width = header.biWidth;
+    if (header.biHeight == LONG_MIN)
+        return failure(ErrorCode::kClipboardError, "invalid DIB height");
     const int height_abs = header.biHeight < 0 ? -header.biHeight : header.biHeight;
-    if (width <= 0 || height_abs <= 0) return std::nullopt;
+    if (!Image::valid_size(width, height_abs))
+        return failure(ErrorCode::kClipboardError, "invalid DIB dimensions");
     const bool top_down = header.biHeight < 0;
     const int bytes_per_pixel = header.biBitCount / 8;
     const std::size_t stride =
@@ -69,10 +85,7 @@ Result<std::optional<Image>> image_from_dib(HANDLE handle) {
         4U;
     const auto* base = static_cast<const std::uint8_t*>(raw);
     const std::uint8_t* bits = base + header.biSize;
-    if (const std::size_t available = GlobalSize(handle);
-        static_cast<std::size_t>(bits - base) +
-                stride * static_cast<std::size_t>(height_abs) >
-            available) {
+    if (stride * static_cast<std::size_t>(height_abs) > available - header.biSize) {
         return failure(ErrorCode::kClipboardError, "clipboard DIB is truncated");
     }
     Image image(width, height_abs);
@@ -150,6 +163,8 @@ Result<std::optional<Image>> image_from_bitmap(HBITMAP bitmap) {
     }
     const int width = info.bmWidth;
     const int height = info.bmHeight;
+    if (!Image::valid_size(width, height))
+        return failure(ErrorCode::kClipboardError, "oversized bitmap");
     BITMAPINFO request{};
     request.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     request.bmiHeader.biWidth = width;
@@ -166,7 +181,7 @@ Result<std::optional<Image>> image_from_bitmap(HBITMAP bitmap) {
     const int rows = GetDIBits(screen, bitmap, 0, static_cast<UINT>(height), bgra.data(), &request,
                                DIB_RGB_COLORS);
     ReleaseDC(nullptr, screen);
-    if (rows == 0) {
+    if (rows != height) {
         return failure(ErrorCode::kClipboardError, "GetDIBits failed for clipboard bitmap");
     }
     Image image(width, height);
@@ -199,11 +214,17 @@ class Win32Clipboard final : public IClipboard {
             if (HANDLE handle = GetClipboardData(png_format)) {
                 if (const void* raw = GlobalLock(handle)) {
                     const std::size_t size = GlobalSize(handle);
+                    if (size > Image::max_encoded_bytes) {
+                        GlobalUnlock(handle);
+                        return failure(ErrorCode::kClipboardError, "oversized clipboard PNG");
+                    }
                     std::vector<std::uint8_t> bytes(static_cast<const std::uint8_t*>(raw),
                                                     static_cast<const std::uint8_t*>(raw) + size);
                     GlobalUnlock(handle);
                     auto decoded = Image::decode(bytes);
-                    if (decoded) return std::optional<Image>{std::move(*decoded)};
+                    if (!decoded)
+                        return std::unexpected(decoded.error());
+                    return std::optional<Image>{std::move(*decoded)};
                 }
             }
         }
@@ -228,22 +249,29 @@ class Win32Clipboard final : public IClipboard {
         auto png = image.encode(ImageFormat::kPng);
         if (!png) return std::unexpected(png.error());
 
-        ClipboardGuard guard;
-        if (!guard.opened) {
-            return failure(ErrorCode::kClipboardError, "could not open the Windows clipboard");
-        }
-        if (!EmptyClipboard()) {
-            return failure(ErrorCode::kClipboardError, "could not empty the Windows clipboard");
-        }
-        if (HGLOBAL dib = make_dib(image)) {
-            if (SetClipboardData(CF_DIB, dib) == nullptr) GlobalFree(dib);
-        }
-        const UINT png_format = RegisterClipboardFormatW(L"PNG");
-        if (png_format != 0) {
-            if (HGLOBAL blob = make_blob(*png)) {
-                if (SetClipboardData(png_format, blob) == nullptr) GlobalFree(blob);
+        ClipboardGuard guard(true);
+        if (!guard.opened)
+            return failure(ErrorCode::kClipboardError, "could not open clipboard");
+        HGLOBAL dib = make_dib(image);
+        const UINT format = RegisterClipboardFormatW(L"PNG");
+        HGLOBAL blob = format ? make_blob(*png) : nullptr;
+        bool published = false;
+        if ((dib || blob) && EmptyClipboard()) {
+            if (dib && SetClipboardData(CF_DIB, dib)) {
+                published = true;
+                dib = nullptr;
+            }
+            if (blob && SetClipboardData(format, blob)) {
+                published = true;
+                blob = nullptr;
             }
         }
+        if (dib)
+            GlobalFree(dib);
+        if (blob)
+            GlobalFree(blob);
+        if (!published)
+            return failure(ErrorCode::kClipboardError, "could not publish clipboard image");
         return {};
     }
 };
@@ -255,12 +283,6 @@ ForegroundApp query_foreground_app() noexcept {
     try {
         HWND window = GetForegroundWindow();
         if (window == nullptr) return app;
-        std::array<wchar_t, 512> title{};
-        const int title_len = GetWindowTextW(window, title.data(), static_cast<int>(title.size()));
-        if (title_len > 0) {
-            app.window_title = wide_to_utf8(std::wstring(title.data(),
-                                                         static_cast<std::size_t>(title_len)));
-        }
         DWORD process_id = 0;
         GetWindowThreadProcessId(window, &process_id);
         if (process_id == 0) return app;

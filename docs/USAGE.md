@@ -1,100 +1,49 @@
 # Usage
 
-## Install dependencies
+## Installation
 
-Tesseract OCR is the only runtime dependency.
+Download the archive and matching SHA-256 checksum for your operating system. Extract the full directory. Windows and macOS packages include Qt. Install Tesseract with English language data in its standard location. On Windows use the installer under Program Files. On macOS use `brew install tesseract`. Ubuntu requires `tesseract-ocr libqt6pdf6 libqt6widgets6 libqt6gui6 libx11-6`. For custom installs set `SECRETSIMAGE_TESSERACT` to the executable's absolute path.
 
-| OS | Command |
-|---|---|
-| Debian/Ubuntu | `sudo apt install tesseract-ocr libx11-dev` |
-| Fedora | `sudo dnf install tesseract libX11-devel` |
-| macOS | `brew install tesseract` |
-| Windows | `choco install tesseract` (or the UB Mannheim installer) |
+## Private capture and review
 
-The executable is resolved in this order: `SECRETSIMAGE_TESSERACT` (if
-set), `PATH`, then the standard installer locations (`%ProgramFiles%`,
-`%ProgramFiles(x86)%` and `%LOCALAPPDATA%\Programs` on Windows — the UB
-Mannheim installer does not touch `PATH` unless asked — and `/usr/local`,
-`/opt/homebrew`, `/usr` elsewhere). Build requirements: CMake 3.20+ and a C++23 compiler
-(GCC 13+, Clang 16+, MSVC from Visual Studio 2022, Apple Clang 15+).
+Run `secretsimage watch` and press **Ctrl+Alt+Shift+S**. Drag across the monitor under the pointer. Press Escape to cancel. `secretsimage capture` offers the same selection once. Zoom in to inspect the protected pixels, drag over any remaining sensitive regions and click **Save image** or **Copy approved image**. The raw capture stays in application memory and the clipboard changes only when you choose Copy. On X11 keep the application open until you paste. macOS needs Screen Recording permission for screen capture. The global shortcut and full-desktop capture on Linux require X11. Use `review` on native Wayland.
 
 ```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
-cmake --install build   # optional
+secretsimage capture -o protected.png
+secretsimage review received.png -o inspected.png --audit-log review.jsonl
+secretsimage watch --timeout 300
 ```
 
-## Watch mode (paste interception)
+`watch --observe-clipboard` can review an image another application has already copied. That application and clipboard history may already hold the original. The observer displays a private preview and requires an explicit copy action. `--poll-ms` controls the observation interval.
 
-```sh
-secretsimage watch --audit-log ~/.local/state/secretsimage/audit.jsonl
-```
-
-Run it from your session startup (Task Scheduler / Startup folder on
-Windows, a systemd user service on Linux, a LaunchAgent on macOS). Then
-take screenshots and copy images as usual: whatever you paste — into a
-terminal, Word, Excel, PowerPoint, Teams, Slack, Jira in the browser, a
-pull request — is already redacted. Each event prints one line, for
-example:
-
-```
-REDACTED clipboard image 1920x1080: 2 finding(s): aws_access_key, email (412 ms) [app: WINWORD.EXE]
-clean image 800x600 left on clipboard (180 ms) [app: Code]
-ERROR: clipboard poll failed: tesseract executable was not found ...
-```
-
-Options: `--poll-ms 200` (clipboard poll interval), `--timeout <seconds>`
-(stop automatically; 0 = until Ctrl+C), plus the shared detection flags
-below. On native Wayland, watch mode is unavailable (see
-[ARCHITECTURE.md](ARCHITECTURE.md)); use XWayland or file mode.
-
-## File mode
+## Files, PDFs and CI
 
 ```sh
 secretsimage redact screenshot.png -o screenshot.redacted.png
-secretsimage redact attachments/*.png --output-dir redacted/
+secretsimage redact attachments/*.png --output-dir redacted
+secretsimage scan --json --require-text screenshot.png
+secretsimage pdf source.pdf -o protected.pdf --profile team.json
 ```
 
-Writes `<output>.audit.json` next to each output unless `--report` says
-otherwise. The input file is never modified, and output must not equal
-input.
+Image inputs support static PNG, JPEG and BMP. Animated and unsupported formats fail the scan. Choose distinct inputs, outputs and reports, including across batch files. `redact` creates `<output>.audit.json` unless you provide `--report`. PDFs may contain up to 200 pages, subject to the raster budget. The exported pages preserve page dimensions. Text, forms, links, attachments, original metadata and digital signatures are discarded during reconstruction.
 
-## CI mode
+`scan` returns 0 for a completed clean scan, 2 for findings, 3 for incomplete analysis and 1 for processing errors. An ambiguous or incomplete private key block, exceeded detector budget or required text missing needs review. `scan --json --stdin` reads a single image from binary standard input. `--fail-on-secret` also makes `redact` return 2 when it finds something.
 
-`scan` exits 2 when any image contains secrets:
+## Project policy
 
-```yaml
-- name: No secrets in documentation screenshots
-  run: |
-    sudo apt-get install -y tesseract-ocr
-    ./secretsimage scan docs/images/*.png
+Pass `--profile team.json`. For the built-in pull-request job commit the policy as `.secretsimage.json` at the repository root. Changes to the profile take effect in PR reviews after they reach the base branch.
+
+```json
+{"version":1,"country":"MX","prefixes":["TEAM_","CLIENT-"],"requireText":true}
 ```
 
-To *fix* instead of fail, run `redact --output-dir` in the job and upload
-the redacted images and audit reports as artifacts; add
-`--fail-on-secret` if the job should also go red when something was found.
+All fields except `version` are optional. `country` enables Mexican RFC, CURP and CLABE detection. Prefixes are literal, case-sensitive strings of 2–32 letters, digits, underscores or hyphens, with up to 64 entries. Invalid profiles stop processing. Use `requireText` for inputs expected to contain text.
 
-## Shared options
-
-| Flag | Meaning |
+| Other flag | Effect |
 |---|---|
-| `--ip-mode private\|all\|off` | Which IPv4 addresses are sensitive (default `private`: RFC 1918, loopback, link-local, CGNAT). |
-| `--padding <px>` | Extra solid-fill margin around findings (default 4). |
-| `--no-high-entropy` | Disable the generic high-entropy token rule. |
-| `--ocr-upscale <n>` | Also run OCR at this upscale factor (default 2; 1 = native only). |
+| `--ip-mode private`, `all` or `off` | Select the scope of IPv4 detection. |
+| `--padding N` | Add a margin around detected regions, in pixels. The default is 4. |
+| `--no-high-entropy` | Disable the generic token rule. |
+| `--ocr-upscale N` | Add an upscaled OCR pass. The default is 2. Use 1 for native scale. |
 
-## Troubleshooting
-
-- **"tesseract executable was not found"** — install Tesseract, add it to
-  `PATH`, or set `SECRETSIMAGE_TESSERACT` to its full path. Standard
-  installer locations are probed automatically, so this only fires for
-  custom installs. Watch mode checks at startup and exits immediately
-  instead of running unprotected; if OCR fails on an individual image the
-  clipboard is left untouched and the error is printed once per new image.
-- **Nothing happens in watch mode on Linux** — check you are on X11 or
-  XWayland (`echo $XDG_SESSION_TYPE`) and that the build found
-  `libx11-dev`.
-- **A secret was missed** — OCR is probabilistic. Treat the tool as one
-  layer: keep server-side scanning of attachments and rotate anything
-  that leaked. Small or low-contrast text is hardest; `--ocr-upscale 3`
-  sometimes helps.
+The **PR image review** workflow reads changed image blobs, reports statuses and boxes, and fails on findings, unsupported content or incomplete analysis. The summary contains file names, categories and coordinates. Originals and decoded values are excluded.

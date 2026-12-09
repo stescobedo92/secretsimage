@@ -13,6 +13,7 @@ enum class ErrorCode {
     kEncodeError,
     kOcrUnavailable,
     kOcrFailed,
+    kIndeterminate,
     kClipboardUnavailable,
     kClipboardError,
     kUnsupportedPlatform,
@@ -26,6 +27,8 @@ enum class ErrorCode {
         case ErrorCode::kDecodeError: return "decode_error";
         case ErrorCode::kEncodeError: return "encode_error";
         case ErrorCode::kOcrUnavailable: return "ocr_unavailable";
+        case ErrorCode::kIndeterminate:
+            return "indeterminate";
         case ErrorCode::kOcrFailed: return "ocr_failed";
         case ErrorCode::kClipboardUnavailable: return "clipboard_unavailable";
         case ErrorCode::kClipboardError: return "clipboard_error";

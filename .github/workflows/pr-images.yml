@@ -1,0 +1,38 @@
+name: PR image review
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  images:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out trusted scanner and profile
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: trusted
+          persist-credentials: false
+      - name: Fetch proposed Git objects
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: proposed
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build trusted scanner
+        working-directory: trusted
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build tesseract-ocr libx11-dev libxcb1-dev qt6-base-dev qt6-pdf-dev
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSECRETSIMAGE_BUILD_TESTS=OFF -DSECRETSIMAGE_BUILD_TOOLS=OFF -DSECRETSIMAGE_ENABLE_LTO=OFF
+          cmake --build build --target secretsimage --parallel 4
+      - name: Review changed images
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          profile=()
+          if [[ -f trusted/.secretsimage.json ]]; then profile=(--profile trusted/.secretsimage.json); fi
+          python3 trusted/tools/scan_pr.py --repo proposed --base "$BASE_SHA" --head "$HEAD_SHA" --scanner trusted/build/secretsimage --summary "$GITHUB_STEP_SUMMARY" "${profile[@]}"

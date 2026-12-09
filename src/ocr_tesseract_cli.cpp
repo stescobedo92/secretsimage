@@ -1,8 +1,11 @@
 #include "secretsimage/ocr.hpp"
 
+#include <QElapsedTimer>
+#include <QProcess>
+#include <QProcessEnvironment>
 #include <algorithm>
-#include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -12,7 +15,8 @@
 #include <vector>
 
 #if defined(_WIN32)
-#include <process.h>
+#include <shlobj.h>
+#include <windows.h>
 #else
 #include <sys/wait.h>
 #include <unistd.h>
@@ -21,68 +25,62 @@
 namespace secretsimage {
 namespace {
 
-struct TempFiles {
-    std::filesystem::path image_path;
-    std::filesystem::path output_base;
-    ~TempFiles() {
-        std::error_code ec;
-        std::filesystem::remove(image_path, ec);
-        std::filesystem::remove(output_base.string() + ".tsv", ec);
+// Qt starts the absolute program directly. The screenshot and the recognized
+// words travel exclusively through anonymous pipes.
+Result<std::string> run_ocr(const std::filesystem::path &executable, const QStringList &arguments,
+                            std::span<const std::uint8_t> input, int timeout_ms) {
+    QProcess process;
+    process.setProgram(QString::fromStdU16String(executable.u16string()));
+    process.setArguments(arguments);
+    process.setWorkingDirectory(QString::fromStdU16String(executable.parent_path().u16string()));
+    process.setStandardErrorFile(QProcess::nullDevice());
+    QProcessEnvironment env;
+#ifdef _WIN32
+    env.insert("SystemRoot", qEnvironmentVariable("SystemRoot"));
+    env.insert("PATH", qEnvironmentVariable("SystemRoot") + "/System32");
+#else
+    env.insert("PATH", "/usr/bin:/bin");
+#endif
+    env.insert("LC_ALL", "C");
+    env.insert("OMP_THREAD_LIMIT", "2");
+    process.setProcessEnvironment(env);
+    QElapsedTimer timer;
+    timer.start();
+    process.start();
+    if (!process.waitForStarted(std::min(timeout_ms, 5000)))
+        return failure(ErrorCode::kOcrUnavailable, "cannot start the configured OCR engine");
+    const auto stop = [&process] {
+        process.kill();
+        process.waitForFinished(5000);
+    };
+    if (!input.empty() &&
+        process.write(reinterpret_cast<const char *>(input.data()),
+                      static_cast<qint64>(input.size())) != static_cast<qint64>(input.size())) {
+        stop();
+        return failure(ErrorCode::kOcrFailed, "failed to deliver image to OCR");
     }
-};
-
-[[nodiscard]] std::filesystem::path unique_temp_base() {
-    static std::atomic<unsigned long long> counter{0};
-    const auto stamp = static_cast<unsigned long long>(
-        std::chrono::steady_clock::now().time_since_epoch().count());
-#if defined(_WIN32)
-    const auto process_id = static_cast<unsigned long long>(_getpid());
-#else
-    const auto process_id = static_cast<unsigned long long>(getpid());
-#endif
-    std::ostringstream name;
-    name << "secretsimage-ocr-" << process_id << '-' << stamp << '-'
-         << counter.fetch_add(1, std::memory_order_relaxed);
-    return std::filesystem::temp_directory_path() / name.str();
-}
-
-// Runs a fixed command line built only from our own executable path, our own
-// temporary file names and integer/whitelisted options. Returns the exit
-// code, or -1 when the process could not be started.
-[[nodiscard]] int run_capture(const std::string& command, std::string& captured) {
-#if defined(_WIN32)
-    // cmd.exe /c strips the first and last quote characters when a command
-    // contains several quoted parts (paths with spaces, e.g. under
-    // "Program Files"). An extra outer pair of quotes preserves them.
-    const std::string wrapped = '"' + command + '"';
-    FILE* pipe = _popen(wrapped.c_str(), "rb");
-#else
-    FILE* pipe = popen(command.c_str(), "r");
-#endif
-    if (pipe == nullptr) return -1;
-    std::array<char, 4096> buffer{};
-    while (std::size_t read = std::fread(buffer.data(), 1, buffer.size(), pipe)) {
-        captured.append(buffer.data(), read);
-        if (captured.size() > (1U << 20U)) break;  // version banners are tiny
+    process.closeWriteChannel();
+    std::string output;
+    constexpr qsizetype max_output = 8 * 1024 * 1024;
+    while (true) {
+        const QByteArray chunk = process.readAllStandardOutput();
+        if (output.size() + static_cast<std::size_t>(chunk.size()) >
+            static_cast<std::size_t>(max_output)) {
+            stop();
+            return failure(ErrorCode::kIndeterminate, "OCR output exceeded the analysis budget");
+        }
+        output.append(chunk.constData(), static_cast<std::size_t>(chunk.size()));
+        if (process.state() == QProcess::NotRunning)
+            break;
+        if (timer.elapsed() >= timeout_ms) {
+            stop();
+            return failure(ErrorCode::kIndeterminate, "OCR deadline exceeded");
+        }
+        process.waitForReadyRead(50);
     }
-#if defined(_WIN32)
-    return _pclose(pipe);
-#else
-    const int status = pclose(pipe);
-    if (WIFEXITED(status)) return WEXITSTATUS(status);
-    return -1;
-#endif
-}
-
-[[nodiscard]] bool quote_safe(const std::string& text) noexcept {
-    // Paths or options containing shell metacharacters are rejected rather
-    // than escaped: this program generates its own temp paths, and the
-    // tesseract executable path comes from local configuration only.
-    return text.find_first_of("\"'`$&;|<>!\n\r") == std::string::npos;
-}
-
-[[nodiscard]] std::string quoted(const std::filesystem::path& path) {
-    return '"' + path.string() + '"';
+    if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0)
+        return failure(ErrorCode::kOcrFailed, "OCR process failed");
+    return output;
 }
 
 [[nodiscard]] std::vector<std::string> split_tabs(const std::string& line) {
@@ -98,7 +96,9 @@ struct TempFiles {
 }
 
 [[nodiscard]] int parse_int(const std::string& text) noexcept {
-    return std::atoi(text.c_str());  // TSV numbers are engine-generated; junk maps to 0
+    int value = -1;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+    return error == std::errc{} && end == text.data() + text.size() ? value : -1;
 }
 
 [[nodiscard]] float parse_float(const std::string& text) noexcept {
@@ -143,43 +143,28 @@ struct TempFiles {
 #endif
 }
 
-// Install prefixes probed when the bare `tesseract` name does not resolve
-// through PATH. On Windows these come only from the machine/user program
-// directory variables -- never the working directory -- so a stray
-// executable next to the input images cannot be picked up.
+// Standard installations only. An explicit absolute override is available for
+// custom or per-user installs; a project directory is never searched.
 [[nodiscard]] std::vector<std::filesystem::path> standard_tesseract_roots() {
+#ifdef _WIN32
     std::vector<std::filesystem::path> roots;
-    auto add_env = [&roots](const char* name, const char* suffix = nullptr) {
-        const char* value = std::getenv(name);
-        if (value == nullptr || value[0] == '\0') return;
-        std::filesystem::path root(value);
-        if (suffix != nullptr) root /= suffix;
-        if (std::find(roots.begin(), roots.end(), root) == roots.end()) {
-            roots.push_back(std::move(root));
-        }
-    };
-#if defined(_WIN32)
-    add_env("ProgramFiles");
-    add_env("ProgramW6432");
-    add_env("ProgramFiles(x86)");
-    add_env("LOCALAPPDATA", "Programs");
-#else
-    static_cast<void>(add_env);
-    roots = {"/usr/local", "/opt/homebrew", "/usr"};
-#endif
+    for (const auto *id : {&FOLDERID_ProgramFiles, &FOLDERID_ProgramFilesX86}) {
+        PWSTR path = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(*id, 0, nullptr, &path)))
+            roots.emplace_back(path);
+        CoTaskMemFree(path);
+    }
     return roots;
+#else
+    return {"/usr/local", "/opt/homebrew", "/usr"};
+#endif
 }
 
-[[nodiscard]] bool responds_to_version(const std::filesystem::path& executable) {
-    const std::string exe = executable.string();
-    if (!quote_safe(exe)) return false;
-    std::string out;
-#if defined(_WIN32)
-    const std::string sink = " 2>NUL";
-#else
-    const std::string sink = " 2>/dev/null";
-#endif
-    return run_capture(quoted(executable) + " --version" + sink, out) == 0;
+bool responds_to_version(const std::filesystem::path &executable) {
+    if (!executable.is_absolute())
+        return false;
+    auto version = run_ocr(executable, {"--version"}, {}, 5000);
+    return version && version->starts_with("tesseract ");
 }
 
 [[nodiscard]] int clamp_upscale_factor(const Image& image, int requested) noexcept {
@@ -187,7 +172,9 @@ struct TempFiles {
     while (factor > 1) {
         const auto pixels = static_cast<std::int64_t>(image.width()) * factor *
                             static_cast<std::int64_t>(image.height()) * factor;
-        if (pixels <= 80'000'000) break;  // keep temp images and OCR time bounded
+        if (pixels <= Image::max_pixels && image.width() <= 32768 / factor &&
+            image.height() <= 32768 / factor)
+            break; // keep temp images and OCR time bounded
         --factor;
     }
     return factor;
@@ -200,10 +187,9 @@ TesseractCliOcrEngine::TesseractCliOcrEngine(std::filesystem::path executable)
     // The plain "tesseract" default resolves through the documented
     // environment override so every construction site behaves the same.
     if (executable_ == std::filesystem::path("tesseract")) {
-        if (const char* from_env = std::getenv("SECRETSIMAGE_TESSERACT");
-            from_env != nullptr && from_env[0] != '\0') {
-            executable_ = from_env;
-        }
+        const auto override_path = qEnvironmentVariable("SECRETSIMAGE_TESSERACT");
+        if (!override_path.isEmpty())
+            executable_ = std::filesystem::path(override_path.toStdU16String());
     }
 }
 
@@ -219,19 +205,18 @@ std::filesystem::path find_standard_tesseract(const std::vector<std::filesystem:
 
 bool TesseractCliOcrEngine::is_available() {
     if (available_cached_ >= 0) return available_cached_ == 1;
-    bool available = responds_to_version(executable_);
-    if (!available && executable_ == std::filesystem::path("tesseract")) {
-        // Bare default name and PATH missed: standard installer locations
-        // are the last resort. Each root is validated separately so a
-        // broken install in an earlier root cannot shadow a working one.
-        for (const std::filesystem::path& root : standard_tesseract_roots()) {
-            const std::filesystem::path candidate = find_standard_tesseract({root});
+    bool available = false;
+    if (executable_ == "tesseract") {
+        for (const auto &root : standard_tesseract_roots()) {
+            const auto candidate = find_standard_tesseract({root});
             if (!candidate.empty() && responds_to_version(candidate)) {
                 executable_ = candidate;
                 available = true;
                 break;
             }
         }
+    } else {
+        available = responds_to_version(executable_);
     }
     available_cached_ = available ? 1 : 0;
     return available;
@@ -242,58 +227,43 @@ Result<OcrResult> TesseractCliOcrEngine::recognize(const Image& image, const Ocr
         return failure(ErrorCode::kInvalidArgument, "OCR requires a non-empty image");
     }
     if (!is_available()) {
-        return failure(ErrorCode::kOcrUnavailable,
-                       "tesseract executable was not found or did not run: " +
-                           executable_.string() +
-                           " (install Tesseract OCR, add it to PATH, or set "
-                           "SECRETSIMAGE_TESSERACT to its full path)");
+        return failure(
+            ErrorCode::kOcrUnavailable,
+            "tesseract executable was not found or did not run: " + executable_.string() +
+                " (install Tesseract OCR or set "
+                "SECRETSIMAGE_TESSERACT to its full path)");
     }
-    if (!quote_safe(options.language) || options.language.size() > 32) {
+    if (options.language.empty() || options.language.size() > 32 ||
+        options.language.find_first_not_of(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_+") !=
+            std::string::npos) {
         return failure(ErrorCode::kInvalidArgument, "invalid OCR language option");
     }
 
     const int factor = clamp_upscale_factor(image, options.upscale_factor);
-    const Image scaled = factor > 1 ? upscale_nearest(image, factor) : image;
-
-    TempFiles temp;
-    temp.output_base = unique_temp_base();
-    temp.image_path = temp.output_base.string() + ".png";
-    if (auto saved = scaled.save_file(temp.image_path); !saved) {
-        return std::unexpected(saved.error());
-    }
-
-    std::ostringstream command;
-    command << quoted(executable_) << ' ' << quoted(temp.image_path) << ' '
-            << quoted(temp.output_base) << " --psm "
-            << std::clamp(options.page_segmentation_mode, 0, 13) << " -l " << options.language
-            << " tsv 2>/dev/null";
-#if defined(_WIN32)
-    // NUL is the Windows null device; stderr is discarded to keep console
-    // output clean while the exit code still reports failure.
-    std::string cmd = command.str();
-    const std::string posix_sink = "2>/dev/null";
-    cmd.replace(cmd.size() - posix_sink.size(), posix_sink.size(), "2>NUL");
-#else
-    const std::string cmd = command.str();
-#endif
-    std::string captured;
-    if (run_capture(cmd, captured) != 0) {
-        return failure(ErrorCode::kOcrFailed, "tesseract exited with a non-zero status");
-    }
-
-    std::ifstream in(temp.output_base.string() + ".tsv", std::ios::binary);
-    if (!in) {
-        return failure(ErrorCode::kOcrFailed, "tesseract produced no TSV output");
-    }
-    std::ostringstream tsv;
-    tsv << in.rdbuf();
-    auto result = parse_tesseract_tsv(tsv.str(), image.width(), image.height());
+    const auto encoded = factor > 1 ? upscale_nearest(image, factor).encode(ImageFormat::kPng)
+                                    : image.encode(ImageFormat::kPng);
+    if (!encoded)
+        return std::unexpected(encoded.error());
+    const QStringList args{
+        "stdin", "stdout",
+        "--psm", QString::number(std::clamp(options.page_segmentation_mode, 0, 13)),
+        "-l",    QString::fromStdString(options.language),
+        "-c",    "tessedit_create_tsv=1"};
+    auto tsv = run_ocr(executable_, args, *encoded, 30000);
+    if (!tsv)
+        return std::unexpected(tsv.error());
+    auto result = parse_tesseract_tsv(*tsv, image.width() * factor, image.height() * factor);
     if (result && factor > 1) {
+        result->image_width = image.width();
+        result->image_height = image.height();
         for (OcrWord& word : result->words) {
+            const int right = (word.box.right() + factor - 1) / factor;
+            const int bottom = (word.box.bottom() + factor - 1) / factor;
             word.box.x /= factor;
             word.box.y /= factor;
-            word.box.width = std::max(1, word.box.width / factor);
-            word.box.height = std::max(1, word.box.height / factor);
+            word.box.width = right - word.box.x;
+            word.box.height = bottom - word.box.y;
         }
     }
     return result;
@@ -337,8 +307,16 @@ Result<OcrResult> parse_tesseract_tsv(const std::string& tsv, int image_width, i
         return value;
     };
     while (std::getline(input, line)) {
+        if (line.size() > 16384)
+            return failure(ErrorCode::kIndeterminate, "oversized OCR row");
+        if (line.empty() || line == "\r")
+            continue;
         const std::vector<std::string> fields = split_tabs(line);
-        if (parse_int(field(fields, c_level)) != 5) continue;  // 5 = word level
+        const int level = parse_int(field(fields, c_level));
+        if (level < 1 || level > 5 || fields.size() < header.size())
+            return failure(ErrorCode::kIndeterminate, "incomplete OCR row");
+        if (level != 5)
+            continue; // 5 = word level
         std::string text = field(fields, c_text);
         if (text.empty()) continue;
         OcrWord word;
@@ -349,16 +327,17 @@ Result<OcrResult> parse_tesseract_tsv(const std::string& tsv, int image_width, i
         word.block = parse_int(field(fields, c_block));
         word.paragraph = parse_int(field(fields, c_par));
         word.line = parse_int(field(fields, c_line));
-        if (!word.box.empty()) result.words.push_back(std::move(word));
+        if (word.box.empty() || word.box.x < 0 || word.box.y < 0 ||
+            static_cast<std::int64_t>(word.box.x) + word.box.width > image_width ||
+            static_cast<std::int64_t>(word.box.y) + word.box.height > image_height ||
+            word.text.size() > 4096 || result.words.size() >= 50000)
+            return failure(ErrorCode::kIndeterminate, "invalid or oversized OCR result");
+        result.words.push_back(std::move(word));
     }
     return result;
 }
 
 std::unique_ptr<IOcrEngine> make_default_ocr_engine() {
-    const char* from_env = std::getenv("SECRETSIMAGE_TESSERACT");
-    if (from_env != nullptr && from_env[0] != '\0') {
-        return std::make_unique<TesseractCliOcrEngine>(std::filesystem::path(from_env));
-    }
     return std::make_unique<TesseractCliOcrEngine>();
 }
 

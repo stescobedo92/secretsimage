@@ -72,7 +72,8 @@ class X11Clipboard final : public IClipboard {
         unsigned long item_count = 0;
         unsigned long bytes_after = 0;
         unsigned char* data = nullptr;
-        XGetWindowProperty(display_, window_, atom_property_, 0, 1L << 28, True, AnyPropertyType,
+        XGetWindowProperty(display_, window_, atom_property_, 0,
+                           static_cast<long>(Image::max_encoded_bytes / 4), True, AnyPropertyType,
                            &actual_type, &actual_format, &item_count, &bytes_after, &data);
         if (data == nullptr) return std::optional<Image>{};
         if (actual_type == atom_incr_) {
@@ -81,8 +82,13 @@ class X11Clipboard final : public IClipboard {
                            "clipboard image uses the INCR transfer protocol (very large image), "
                            "which this backend does not support yet");
         }
-        const std::size_t byte_count =
-            item_count * static_cast<std::size_t>(actual_format == 0 ? 1 : actual_format / 8);
+        if (actual_type != atom_png_ || actual_format != 8 || bytes_after != 0 ||
+            item_count > Image::max_encoded_bytes) {
+            XFree(data);
+            return failure(ErrorCode::kClipboardError,
+                           "unsupported or oversized clipboard selection");
+        }
+        const auto byte_count = static_cast<std::size_t>(item_count);
         std::vector<std::uint8_t> bytes(data, data + byte_count);
         XFree(data);
         auto decoded = Image::decode(bytes);
@@ -104,15 +110,11 @@ class X11Clipboard final : public IClipboard {
     }
 
     void pump_events() override {
-        while (XPending(display_) > 0) {
-            XEvent event{};
-            XNextEvent(display_, &event);
-            if (event.type == SelectionClear) {
-                owned_png_.clear();
-            } else if (event.type == SelectionRequest) {
-                serve_request(event.xselectionrequest);
-            }
-        }
+        XEvent event{};
+        while (XCheckTypedEvent(display_, SelectionClear, &event))
+            owned_png_.clear();
+        while (XCheckTypedEvent(display_, SelectionRequest, &event))
+            serve_request(event.xselectionrequest);
     }
 
   private:
@@ -198,11 +200,6 @@ ForegroundApp query_foreground_app() noexcept {
     }
     if (data != nullptr) XFree(data);
     if (active != 0) {
-        app.window_title =
-            read_window_text_property(display, active, XInternAtom(display, "_NET_WM_NAME", False));
-        if (app.window_title.empty()) {
-            app.window_title = read_window_text_property(display, active, XA_WM_NAME);
-        }
         app.process_name = read_window_text_property(display, active, XA_WM_CLASS);
     }
     XCloseDisplay(display);

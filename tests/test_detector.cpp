@@ -54,7 +54,7 @@ TEST_CASE("detector flags vendor token and key formats") {
     CHECK(has_kind(detect("token ghp_1234567890abcdefghijklmnopqrstuvwxyz done"),
                    SecretKind::kGitHubToken));
     CHECK(has_kind(detect("export TOKEN=xoxb-1234567890-abcdefgh"), SecretKind::kSlackToken));
-    CHECK(has_kind(detect("-----BEGIN RSA PRIVATE KEY-----"), SecretKind::kPrivateKey));
+    CHECK(has_kind(detect("-----BEGIN RSA PRIVATE KEY-----"), SecretKind::kIncompletePrivateKey));
 }
 
 TEST_CASE("detector flags JWT and bearer tokens") {

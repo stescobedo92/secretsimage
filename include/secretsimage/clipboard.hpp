@@ -15,14 +15,9 @@
 
 namespace secretsimage {
 
-// Best-effort identity of the application the user is currently working in
-// (terminal, Word, Excel, PowerPoint, Teams, Slack, a browser showing
-// Jira, ...). Used only for the audit log: interception happens at the
-// clipboard, so every application that pastes the image receives the
-// redacted version regardless of this value.
+// Optional process label for the clipboard audit. Window titles are never requested.
 struct ForegroundApp {
     std::string process_name;   // e.g. "WINWORD.EXE", "Code", "firefox"
-    std::string window_title;   // may be empty
 };
 
 [[nodiscard]] ForegroundApp query_foreground_app() noexcept;
@@ -56,6 +51,9 @@ class IClipboard {
 
 struct WatchOptions {
     PipelineOptions pipeline;
+    // A host may present this private preview. True means the user explicitly
+    // approved and the host successfully published the protected image.
+    std::function<bool(const Image &, const PipelineResult &)> on_review_ready;
     std::filesystem::path audit_log_path;  // JSON lines; empty disables file logging
     int poll_interval_ms = 200;
     int timeout_seconds = 0;  // 0 = run until stopped by signal/callback
@@ -64,11 +62,8 @@ struct WatchOptions {
     std::function<bool(const std::string&)> on_event;
 };
 
-// Watches the clipboard and replaces every new image with its redacted
-// version before the user can paste it anywhere. Our own write is
-// recognized by its SHA-256 fingerprint, so the redacted image is never
-// re-processed. If redaction fails the clipboard is left untouched and the
-// failure is reported through on_event (fail-closed logging, no silent pass).
+// Observes external images and offers a private, sanitized preview. Passive
+// monitoring cannot protect data another application already copied.
 class ClipboardWatcher {
   public:
     ClipboardWatcher(std::unique_ptr<IClipboard> clipboard, IOcrEngine& ocr_engine,

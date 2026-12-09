@@ -1,9 +1,12 @@
+#include <QGuiApplication>
 #include <iostream>
 #include <string>
 
 #include "test_framework.hpp"
 
 int main(int argc, char** argv) {
+    qputenv("QT_QPA_PLATFORM", "offscreen");
+    QGuiApplication app(argc, argv);
     std::string include_tag;
     std::string exclude_tag;
     for (int i = 1; i < argc; ++i) {
@@ -37,5 +40,7 @@ int main(int argc, char** argv) {
         }
     }
     std::cout << "passed " << passed << ", failed " << failed << ", skipped " << skipped << '\n';
-    return failed == 0 ? 0 : 1;
+    const bool mandatory =
+        qEnvironmentVariableIntValue("SECRETSIMAGE_REQUIRE_OCR") == 1 && include_tag == "ocr";
+    return failed == 0 && (!mandatory || (passed > 0 && skipped == 0)) ? 0 : 1;
 }

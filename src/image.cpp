@@ -5,7 +5,9 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <stdexcept>
 
+#include "secretsimage/files.hpp"
 #include "stb_image.h"
 #include "stb_image_write.h"
 
@@ -13,16 +15,35 @@ namespace secretsimage {
 namespace {
 
 constexpr std::size_t kChannels = 4;
-constexpr std::size_t kMaxPixels = 200'000'000;  // guard: 200 MP is far beyond any screenshot
+// APNG is also a valid PNG. Identify animation chunks before handing a single
+// raster to either the detector or the publisher.
+bool static_png(std::span<const std::uint8_t> bytes) {
+    if (bytes.size() < 8 || std::memcmp(bytes.data(), "\x89PNG\r\n\x1a\n", 8) != 0)
+        return true;
+    for (std::size_t pos = 8; bytes.size() - pos >= 12;) {
+        std::size_t length = 0;
+        for (unsigned i = 0; i < 4; ++i)
+            length = (length << 8) | bytes[pos + i];
+        if (length > bytes.size() - pos - 12)
+            return false;
+        const auto *type = bytes.data() + pos + 4;
+        if (std::memcmp(type, "acTL", 4) == 0 || std::memcmp(type, "fcTL", 4) == 0 ||
+            std::memcmp(type, "fdAT", 4) == 0)
+            return false;
+        if (std::memcmp(type, "IEND", 4) == 0)
+            return length == 0;
+        pos += length + 12;
+    }
+    return false;
+}
 
 Result<Image> image_from_stb(unsigned char* decoded, int width, int height) {
     if (decoded == nullptr || width <= 0 || height <= 0) {
         if (decoded != nullptr) stbi_image_free(decoded);
-        return failure(ErrorCode::kDecodeError,
-                       std::string{"image decode failed: "} + stbi_failure_reason());
+        return failure(ErrorCode::kDecodeError, "could not decode the image pixels");
     }
     const auto pixel_count = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
-    if (pixel_count > kMaxPixels) {
+    if (!Image::valid_size(width, height)) {
         stbi_image_free(decoded);
         return failure(ErrorCode::kDecodeError, "image exceeds the maximum supported size");
     }
@@ -53,6 +74,8 @@ Image::Image(int width, int height, Color fill) : width_(width), height_(height)
         height_ = 0;
         return;
     }
+    if (!valid_size(width_, height_))
+        throw std::length_error("image exceeds the pixel budget");
     pixels_.resize(static_cast<std::size_t>(width_) * static_cast<std::size_t>(height_) *
                    kChannels);
     for (std::size_t i = 0; i + 3 < pixels_.size(); i += kChannels) {
@@ -64,29 +87,26 @@ Image::Image(int width, int height, Color fill) : width_(width), height_(height)
 }
 
 Result<Image> Image::load_file(const std::filesystem::path& path) {
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
-    if (!in) {
-        return failure(ErrorCode::kIoError, "cannot open input file: " + path.string());
-    }
-    const auto end = in.tellg();
-    if (end <= 0) {
-        return failure(ErrorCode::kIoError, "input file is empty: " + path.string());
-    }
-    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(end));
-    in.seekg(0);
-    if (!in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()))) {
-        return failure(ErrorCode::kIoError, "cannot read input file: " + path.string());
-    }
-    return decode(bytes);
+    auto bytes = read_bytes(path, max_encoded_bytes);
+    if (!bytes)
+        return std::unexpected(bytes.error());
+    return decode(*bytes);
 }
 
 Result<Image> Image::decode(std::span<const std::uint8_t> encoded) {
-    if (encoded.empty() || encoded.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+    if (encoded.empty() || encoded.size() > max_encoded_bytes) {
         return failure(ErrorCode::kDecodeError, "encoded image data is empty or too large");
     }
     int width = 0;
     int height = 0;
     int channels = 0;
+    if (!static_png(encoded) ||
+        !stbi_info_from_memory(encoded.data(), static_cast<int>(encoded.size()), &width, &height,
+                               &channels) ||
+        !valid_size(width, height)) {
+        return failure(ErrorCode::kDecodeError,
+                       "expected a bounded, single-frame PNG, JPEG or BMP");
+    }
     unsigned char* decoded =
         stbi_load_from_memory(encoded.data(), static_cast<int>(encoded.size()), &width, &height,
                               &channels, static_cast<int>(kChannels));
@@ -126,21 +146,24 @@ Result<void> Image::save_file(const std::filesystem::path& path, int jpeg_qualit
     auto encoded = encode(format_from_extension(path), jpeg_quality);
     if (!encoded) return std::unexpected(encoded.error());
 
-    std::error_code ec;
-    if (path.has_parent_path()) {
-        std::filesystem::create_directories(path.parent_path(), ec);
-        if (ec) return failure(ErrorCode::kIoError, "cannot create output directory: " + ec.message());
+    StagedOutput output(path);
+    if (auto opened = output.open(); !opened)
+        return opened;
+    if (auto written = output.write(*encoded); !written)
+        return written;
+    return output.commit();
+}
+
+void Image::flatten_on_white() noexcept {
+    for (std::size_t i = 0; i < pixels_.size(); i += 4) {
+        const unsigned alpha = pixels_[i + 3];
+        if (alpha == 255)
+            continue;
+        for (std::size_t channel = i; channel < i + 3; ++channel)
+            pixels_[channel] = static_cast<std::uint8_t>(
+                (pixels_[channel] * alpha + 255U * (255U - alpha) + 127U) / 255U);
+        pixels_[i + 3] = 255;
     }
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out) {
-        return failure(ErrorCode::kIoError, "cannot open output file: " + path.string());
-    }
-    out.write(reinterpret_cast<const char*>(encoded->data()),
-              static_cast<std::streamsize>(encoded->size()));
-    if (!out) {
-        return failure(ErrorCode::kIoError, "cannot write output file: " + path.string());
-    }
-    return {};
 }
 
 Color Image::pixel_at(int x, int y) const noexcept {

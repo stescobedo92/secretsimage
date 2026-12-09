@@ -1,5 +1,6 @@
 #include "secretsimage/audit.hpp"
 
+#include "secretsimage/files.hpp"
 #include <chrono>
 #include <cstdio>
 #include <ctime>
@@ -65,8 +66,6 @@ std::string audit_to_json(const AuditRecord& record) {
     out << "  \"input\": \"" << json_escape(record.input_label) << "\",\n";
     out << "  \"output\": \"" << json_escape(record.output_label) << "\",\n";
     out << "  \"foreground_app\": \"" << json_escape(record.foreground_app) << "\",\n";
-    out << "  \"foreground_window_title\": \"" << json_escape(record.foreground_window_title)
-        << "\",\n";
     out << "  \"image_width\": " << record.image_width << ",\n";
     out << "  \"image_height\": " << record.image_height << ",\n";
     out << "  \"input_sha256\": \"" << json_escape(record.input_sha256) << "\",\n";
@@ -95,17 +94,29 @@ std::string audit_to_json(const AuditRecord& record) {
     return out.str();
 }
 
-Result<void> write_audit_json(const std::filesystem::path& path, const AuditRecord& record) {
-    std::error_code ec;
-    if (path.has_parent_path()) {
-        std::filesystem::create_directories(path.parent_path(), ec);
-        if (ec) return failure(ErrorCode::kIoError, "cannot create report directory: " + ec.message());
-    }
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out) return failure(ErrorCode::kIoError, "cannot open report file: " + path.string());
-    out << audit_to_json(record);
-    if (!out) return failure(ErrorCode::kIoError, "cannot write report file: " + path.string());
+Result<void> append_audit_json_line(const std::filesystem::path &path, const AuditRecord &record) {
+    // JSON Lines: the pretty-printed record with whitespace collapsed.
+    std::string json = audit_to_json(record);
+    std::string compact;
+    compact.reserve(json.size());
+    for (char ch : json)
+        compact += (ch == '\n' ? ' ' : ch);
+    std::ofstream out(path, std::ios::binary | std::ios::app);
+    if (!(out << compact << '\n' << std::flush))
+        return failure(ErrorCode::kIoError, "cannot persist clipboard audit");
     return {};
+}
+
+Result<void> write_audit_json(const std::filesystem::path &path, const AuditRecord &record) {
+    StagedOutput output(path);
+    if (auto opened = output.open(); !opened)
+        return opened;
+    const auto json = audit_to_json(record);
+    if (auto written =
+            output.write({reinterpret_cast<const std::uint8_t *>(json.data()), json.size()});
+        !written)
+        return written;
+    return output.commit();
 }
 
 }  // namespace secretsimage

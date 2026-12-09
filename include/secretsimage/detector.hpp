@@ -15,6 +15,8 @@ enum class IpMode {
 };
 
 struct DetectorConfig {
+    bool mexico = false;
+    std::vector<std::string> identifier_prefixes;
     bool detect_emails = true;
     bool detect_credit_cards = true;   // Luhn-validated
     bool detect_ibans = true;          // ISO 13616 mod-97 validated
@@ -40,13 +42,13 @@ struct Finding {
     std::size_t matched_length = 0;  // characters, for the audit log only
 };
 
-// Scans OCR output line by line. Findings are de-duplicated so overlapping
-// pattern hits collapse into the widest region. Pure and thread-safe: all
+// Scans OCR output line by line. Only contained duplicates can be removed
+// without reducing coverage. Pure and thread-safe: all
 // pattern state is immutable after first use.
 [[nodiscard]] std::vector<Finding> detect_secrets(const OcrResult& ocr,
                                                   const DetectorConfig& config = {});
 
-// Collapses overlapping findings into the widest ones and sorts them in
+// Removes contained duplicates and sorts all remaining findings in
 // reading order. Used to merge detections from several OCR passes.
 [[nodiscard]] std::vector<Finding> dedupe_findings(std::vector<Finding> findings);
 

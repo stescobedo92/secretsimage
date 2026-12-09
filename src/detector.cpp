@@ -5,7 +5,9 @@
 #include <cctype>
 #include <cmath>
 #include <map>
+#include <optional>
 #include <regex>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 
@@ -449,6 +451,41 @@ void scan_validated_patterns(const LineWords& line, const DetectorConfig& config
             return high_entropy_acceptable(text, config);
         });
     }
+    if (config.mexico) {
+        static const std::regex rfc(
+            R"(\b(?:[A-Z&]|\xC3\x91){3,4}[0-9]{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])[A-Z0-9]{3}\b)");
+        static const std::regex curp(
+            R"(\b[A-Z][AEIOUX][A-Z]{2}[0-9]{6}[HM][A-Z]{5}[A-Z0-9][0-9]\b)");
+        static const std::regex clabe(R"(\b[0-9](?:[ -]?[0-9]){17}\b)");
+        scan(rfc, SecretKind::kRfc, [](auto) { return true; });
+        scan(curp, SecretKind::kCurp, [](auto) { return true; });
+        scan(clabe, SecretKind::kClabe, [](std::string_view candidate) {
+            constexpr int weights[] = {3, 7, 1};
+            int sum = 0;
+            std::size_t index = 0;
+            for (char c : candidate) {
+                if (!is_digit(c))
+                    continue;
+                const int digit = c - '0';
+                if (index == 17)
+                    return (10 - sum % 10) % 10 == digit;
+                sum += (digit * weights[index++ % 3]) % 10;
+            }
+            return false;
+        });
+    }
+    for (const auto &prefix : config.identifier_prefixes) {
+        if (prefix.empty())
+            continue;
+        for (auto pos = line.text.find(prefix); pos != std::string::npos;
+             pos = line.text.find(prefix, pos + prefix.size())) {
+            auto end = pos + prefix.size();
+            while (end < line.text.size() && is_b64url_char(line.text[end]))
+                ++end;
+            if (end > pos + prefix.size())
+                out.push_back({SecretKind::kTeamIdentifier, pos, end});
+        }
+    }
     scan_spaced_tokens(line, out);
 }
 
@@ -611,14 +648,39 @@ std::vector<Finding> detect_secrets(const OcrResult& ocr, const DetectorConfig& 
     const std::vector<LineWords> lines = build_lines(ocr, config.min_word_confidence);
     std::vector<Finding> findings;
     std::vector<Candidate> candidates;
+    std::optional<std::size_t> pem_start;
     for (const LineWords& line : lines) {
-        candidates.clear();
-        try {
-            scan_line_patterns(line, config, candidates);
-            scan_validated_patterns(line, config, candidates);
-        } catch (const std::regex_error&) {
-            continue;  // a pathological line must not abort the whole scan
+        if (line.text.size() > 4096 || line.spans.size() > 512)
+            throw std::length_error("OCR line exceeds analysis budget");
+        const bool key_line = contains_icase(line.text, "PRIVATE KEY");
+        const bool begins = key_line && contains_icase(line.text, "BEGIN");
+        const bool ends = key_line && contains_icase(line.text, "END");
+        if (begins && !pem_start)
+            pem_start = findings.size();
+        if (pem_start || ends) {
+            const auto kind =
+                pem_start ? SecretKind::kPrivateKey : SecretKind::kIncompletePrivateKey;
+            const Box bounds = box_for_span(line, 0, line.text.size());
+            if (!pem_start || *pem_start == findings.size()) {
+                findings.push_back({kind, bounds, line.text.size()});
+            } else {
+                auto &block = findings[*pem_start];
+                block.box = box_union(block.box, bounds);
+                block.matched_length += line.text.size();
+            }
+            if (pem_start && ocr.image_width > 0) {
+                // OCR can omit a complete body line or the end of its encoded text.
+                auto &block = findings[*pem_start];
+                block.box.x = 0;
+                block.box.width = ocr.image_width;
+            }
+            if (ends)
+                pem_start.reset();
+            continue;
         }
+        candidates.clear();
+        scan_line_patterns(line, config, candidates);
+        scan_validated_patterns(line, config, candidates);
         for (Candidate candidate : candidates) {
             expand_candidate_span(line, candidate);
             Box box = box_for_span(line, candidate.begin, candidate.end);
@@ -627,34 +689,32 @@ std::vector<Finding> detect_secrets(const OcrResult& ocr, const DetectorConfig& 
             }
         }
     }
+    if (pem_start)
+        findings[*pem_start].kind = SecretKind::kIncompletePrivateKey;
     return dedupe_findings(std::move(findings));
 }
 
 std::vector<Finding> dedupe_findings(std::vector<Finding> findings) {
-    // Collapse duplicates: keep the largest box, drop any finding mostly
-    // covered by an already kept one (patterns frequently overlap, e.g. a
-    // labelled GitHub token matches both the labelled and GitHub rules).
-    std::sort(findings.begin(), findings.end(), [](const Finding& a, const Finding& b) {
+    if (findings.size() > 4096)
+        throw std::length_error("too many regions for reliable analysis");
+    // Only a fully contained box can be discarded without changing coverage.
+    // Preserve review-required and machine-readable findings in the audit.
+    std::stable_sort(findings.begin(), findings.end(), [](const Finding &a, const Finding &b) {
         return a.box.area() > b.box.area();
     });
     std::vector<Finding> kept;
-    kept.reserve(findings.size());
-    for (const Finding& finding : findings) {
-        bool covered = false;
-        for (const Finding& other : kept) {
-            if (!boxes_overlap(finding.box, other.box)) continue;
-            const int ix0 = std::max(finding.box.x, other.box.x);
-            const int iy0 = std::max(finding.box.y, other.box.y);
-            const int ix1 = std::min(finding.box.right(), other.box.right());
-            const int iy1 = std::min(finding.box.bottom(), other.box.bottom());
-            const auto intersection =
-                static_cast<std::int64_t>(ix1 - ix0) * static_cast<std::int64_t>(iy1 - iy0);
-            if (finding.box.area() > 0 && intersection * 2 >= finding.box.area()) {
-                covered = true;
-                break;
-            }
-        }
-        if (!covered) kept.push_back(finding);
+    for (const auto &finding : findings) {
+        const auto contained = [&](const Finding &other) {
+            return (other.kind == finding.kind ||
+                    (finding.kind != SecretKind::kIncompletePrivateKey &&
+                     finding.kind != SecretKind::kQrCode &&
+                     finding.kind != SecretKind::kBarcode)) &&
+                   other.box.x <= finding.box.x && other.box.y <= finding.box.y &&
+                   other.box.right() >= finding.box.right() &&
+                   other.box.bottom() >= finding.box.bottom();
+        };
+        if (!std::any_of(kept.begin(), kept.end(), contained))
+            kept.push_back(finding);
     }
     std::sort(kept.begin(), kept.end(), [](const Finding& a, const Finding& b) {
         if (a.box.y != b.box.y) return a.box.y < b.box.y;

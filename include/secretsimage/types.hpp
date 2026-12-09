@@ -49,6 +49,13 @@ struct Color {
 // the audit log schema; do not rename existing values.
 enum class SecretKind {
     kPrivateKey,
+    kIncompletePrivateKey,
+    kBarcode,
+    kQrCode,
+    kTeamIdentifier,
+    kRfc,
+    kCurp,
+    kClabe,
     kAwsAccessKey,
     kGcpApiKey,
     kGitHubToken,
@@ -69,23 +76,54 @@ enum class SecretKind {
 
 [[nodiscard]] constexpr const char* to_string(SecretKind kind) noexcept {
     switch (kind) {
-        case SecretKind::kPrivateKey: return "private_key";
-        case SecretKind::kAwsAccessKey: return "aws_access_key";
-        case SecretKind::kGcpApiKey: return "gcp_api_key";
-        case SecretKind::kGitHubToken: return "github_token";
-        case SecretKind::kSlackToken: return "slack_token";
-        case SecretKind::kJwt: return "jwt";
-        case SecretKind::kBearerToken: return "bearer_token";
-        case SecretKind::kConnectionString: return "connection_string";
-        case SecretKind::kLabelledSecret: return "labelled_secret";
-        case SecretKind::kEmail: return "email";
-        case SecretKind::kPrivateIpv4: return "private_ipv4";
-        case SecretKind::kIpv4: return "ipv4";
-        case SecretKind::kIpv6: return "ipv6";
-        case SecretKind::kCreditCard: return "credit_card";
-        case SecretKind::kIban: return "iban";
-        case SecretKind::kSsn: return "ssn";
-        case SecretKind::kHighEntropyToken: return "high_entropy_token";
+    case SecretKind::kIncompletePrivateKey:
+        return "incomplete_private_key";
+    case SecretKind::kBarcode:
+        return "barcode";
+    case SecretKind::kQrCode:
+        return "qr_code";
+    case SecretKind::kTeamIdentifier:
+        return "team_identifier";
+    case SecretKind::kRfc:
+        return "mx_rfc";
+    case SecretKind::kCurp:
+        return "mx_curp";
+    case SecretKind::kClabe:
+        return "mx_clabe";
+    case SecretKind::kPrivateKey:
+        return "private_key";
+    case SecretKind::kAwsAccessKey:
+        return "aws_access_key";
+    case SecretKind::kGcpApiKey:
+        return "gcp_api_key";
+    case SecretKind::kGitHubToken:
+        return "github_token";
+    case SecretKind::kSlackToken:
+        return "slack_token";
+    case SecretKind::kJwt:
+        return "jwt";
+    case SecretKind::kBearerToken:
+        return "bearer_token";
+    case SecretKind::kConnectionString:
+        return "connection_string";
+    case SecretKind::kLabelledSecret:
+        return "labelled_secret";
+    case SecretKind::kEmail:
+        return "email";
+    case SecretKind::kPrivateIpv4:
+        return "private_ipv4";
+    case SecretKind::kIpv4:
+        return "ipv4";
+    case SecretKind::kIpv6:
+        return "ipv6";
+    case SecretKind::kCreditCard:
+        return "credit_card";
+    case SecretKind::kIban:
+        return "iban";
+    case SecretKind::kSsn:
+        return "ssn";
+    case SecretKind::kHighEntropyToken:
+        return "high_entropy_token";
     }
     return "high_entropy_token";
 }

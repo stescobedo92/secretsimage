@@ -23,15 +23,6 @@ std::string describe_findings(const std::vector<Finding>& findings) {
     return out.str();
 }
 
-void append_audit_line(const std::filesystem::path& path, const AuditRecord& record) {
-    // JSON Lines: the pretty-printed record with whitespace collapsed.
-    std::string json = audit_to_json(record);
-    std::string compact;
-    compact.reserve(json.size());
-    for (char ch : json) compact += (ch == '\n' ? ' ' : ch);
-    std::ofstream out(path, std::ios::binary | std::ios::app);
-    if (out) out << compact << '\n';
-}
 
 }  // namespace
 
@@ -50,9 +41,11 @@ Result<bool> ClipboardWatcher::poll_once() {
 
     auto image = clipboard_->read_image();
     if (!image) return std::unexpected(image.error());
-    last_sequence_ = sequence;
-    have_sequence_ = true;
-    if (!image->has_value()) return false;
+    if (!image->has_value()) {
+        last_sequence_ = sequence;
+        have_sequence_ = true;
+        return false;
+    }
 
     Image working = std::move(image->value());
     const std::string fingerprint = sha256_hex(working.pixels());
@@ -65,30 +58,18 @@ Result<bool> ClipboardWatcher::poll_once() {
     const ForegroundApp app = query_foreground_app();
 
     auto result = redact_with_ocr(working, ocr_engine_, options_.pipeline);
-    if (!result) {
-        last_seen_sha256_ = fingerprint;  // do not retry the same image forever
-        // The caller (run loop or embedder) reports the returned error; the
-        // clipboard was left unchanged so no unredacted paste is hidden.
-        return std::unexpected(result.error());
-    }
+    if (!result)
+        return std::unexpected(result.error()); // transient failures remain eligible
+    if (sequence != 0 && clipboard_->change_sequence() != sequence)
+        return false;
     last_seen_sha256_ = fingerprint;
-
-    if (!result->has_secrets()) {
-        if (options_.on_event) {
-            std::ostringstream message;
-            message << "clean image " << width << 'x' << height << " left on clipboard ("
-                    << result->elapsed_ms << " ms)";
-            if (!app.process_name.empty()) message << " [app: " << app.process_name << ']';
-            if (!options_.on_event(message.str())) stop();
-        }
+    last_sequence_ = sequence;
+    have_sequence_ = true;
+    if (!options_.on_review_ready || !options_.on_review_ready(working, *result))
         return true;
-    }
-
-    auto written = clipboard_->write_image(working);
-    if (!written) return std::unexpected(written.error());
+    // The approved user action starts a new clipboard operation. Never mark
+    // the OS's current sequence as ours: another copy may already have won.
     last_written_sha256_ = sha256_hex(working.pixels());
-    last_seen_sha256_ = last_written_sha256_;
-    last_sequence_ = clipboard_->change_sequence();
 
     if (!options_.audit_log_path.empty()) {
         AuditRecord record;
@@ -98,7 +79,6 @@ Result<bool> ClipboardWatcher::poll_once() {
         record.input_label = "clipboard";
         record.output_label = "clipboard";
         record.foreground_app = app.process_name;
-        record.foreground_window_title = app.window_title;
         record.image_width = width;
         record.image_height = height;
         record.input_sha256 = input_hash;
@@ -106,7 +86,8 @@ Result<bool> ClipboardWatcher::poll_once() {
         record.elapsed_ms = result->elapsed_ms;
         record.findings = result->findings;
         record.painted_boxes = result->painted_boxes;
-        append_audit_line(options_.audit_log_path, record);
+        if (auto audit = append_audit_json_line(options_.audit_log_path, record); !audit)
+            return std::unexpected(audit.error());
     }
     if (options_.on_event) {
         std::ostringstream message;

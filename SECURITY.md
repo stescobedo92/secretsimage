@@ -2,32 +2,18 @@
 
 ## Reporting a vulnerability
 
-Please report security issues privately to the repository maintainer
-instead of opening a public issue. Include a reproduction (for detector
-misses, a synthetic case name or a fake-secret screenshot is ideal —
-never send real credentials).
+Report security issues privately to the repository maintainer. Include the affected version, operating system and a synthetic example if possible. Use fabricated credentials in reports.
 
-## What this tool does and does not guarantee
+## Security boundaries
 
-`secretsimage` reduces accidental disclosure of secrets in screenshots.
-It is one layer of defense, not a guarantee:
+Private capture and review keep the original screenshot out of the clipboard. Optional observation starts after another application has copied an image. Existing clipboard history and earlier copies can retain that original.
 
-- OCR is probabilistic. Very small, rotated, low-contrast or heavily
-  compressed text can be missed. Keep server-side controls (attachment
-  scanning, secret rotation on exposure) in place.
-- Watch mode polls the clipboard (default 200 ms). A program reading the
-  clipboard in that window right after a screenshot could see the
-  original image. Kernel/EDR-grade DLP is out of scope.
-- Redaction is irreversible solid fill on the pixels this tool writes,
-  and re-encoding drops input metadata. Images that never passed through
-  the tool are obviously unaffected.
-- Audit logs never contain secret values, matched text, or paths beyond
-  file names. Temporary OCR images live in the OS temp directory for the
-  duration of one OCR run and are deleted immediately; on shared machines
-  treat the temp directory with the usual care.
+OCR and barcode recognition depend on image quality. Inspect the preview before sharing material with small, rotated, low-contrast or obscured text. Use a profile with `requireText` when text is expected. An incomplete analysis blocks unattended exports. When required text is absent the editor preserves known barcode masks and requires an additional manual mask before approval. Partial key blocks and processing failures block export.
+
+OCR runs locally with bounded input, output and execution time. Images and text travel through anonymous pipes. Private staging directories hold protected output during file export. A PDF export rasterizes every page into a new document. Audit records omit matched text, barcode payloads and window titles. User-chosen file names and geometries may still be sensitive.
+
+Install Tesseract and the application in trusted locations. `SECRETSIMAGE_TESSERACT` explicitly designates a trusted executable. The default search uses system installation directories.
 
 ## Supported versions
 
-The latest release on the default branch. Secrets that leaked despite
-the tool must still be rotated — redaction after the fact cannot unpublish
-an image.
+The latest release on the default branch receives fixes. Rotate credentials if an original has already been shared.

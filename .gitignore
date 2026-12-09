@@ -50,6 +50,7 @@ rules.ninja
 # --- Packaging output (published via GitHub Releases, never committed) -------
 *.zip
 *.tar.gz
+!third_party/zxing-readers.tar.gz
 *.tgz
 *.deb
 *.rpm

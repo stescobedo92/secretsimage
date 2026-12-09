@@ -32,7 +32,7 @@ The maintained suite runs under CTest:
 | CTest entry | Label | What it proves |
 |---|---|---|
 | `unit` | `unit` | Detector formats and validators, solid-fill invariants, audit log never leaks values, and the metric gate below at ground-truth OCR level across font sizes 12/18 px and light/dark themes, JPEG q60/q80/q95 geometry. |
-| `ocr_e2e` | `ocr`, `requires-ocr` | Real Tesseract at 14 px and 18 px: redact, OCR again, require **zero** recoverable secrets, every painted region a single solid color, and ≥ 90% ground-truth ink coverage. Skips itself when Tesseract is absent (reported as skipped, not passed). |
+| `ocr_e2e` | `ocr`, `requires-ocr` | Real Tesseract at 14 px and 18 px: redact, OCR again, require **zero** recoverable secrets, every painted region a single solid color, and ≥ 90% ground-truth ink coverage. A missing engine fails mandatory CI and release runs. |
 
 ```sh
 ctest --test-dir build -L unit --output-on-failure
@@ -50,26 +50,10 @@ ctest --test-dir build -L ocr  --output-on-failure
 | Latency p95 | per image, end to end | ≤ 2 s |
 | Field signal | images with secrets found in the monthly attachment review | trending down |
 
-### Last measured run
+### Release acceptance
 
-Environment: Windows 11 (MinGW GCC 13.2) for unit metrics; WSL Ubuntu
-(GCC 15.2, Tesseract 5.5.0) for the real-OCR pass. Corpus seed `20261105`
-(metrics), `99` (OCR e2e), 60 + 20 cases as specified.
+The 0.2.0 corpus includes complete synthetic PEM documents. The ground-truth matrix covers 132 sensitive regions and the real OCR matrix covers 36. The latter reprocesses protected pixels and checks for residual findings. Set `SECRETSIMAGE_REQUIRE_OCR=1` to make a missing OCR executable fail the required suite.
 
-- Ground-truth level: recall 120/120, token/key recall 76/76,
-  over-redaction 0/3774 clean words, pipeline p95 ≈ 0.6 ms (OCR excluded).
-- Real OCR level (16 secret cases × 14 px and 18 px): ground-truth ink
-  coverage 32/32, residual findings on a second OCR pass: 0. A full
-  `scan → redact → scan` CLI round-trip exits 2, then 0; the 4 clean
-  cases in that run produced zero findings, and the full 20-case clean
-  corpus is covered at ground-truth level above.
-- Windows with Tesseract 5.4 installed: the OCR e2e test also reports
-  32/32 coverage with residual 0; a full CLI pass over the 60-case secret
-  corpus detects 60/60 and, after redaction, re-scans with residual 0/60
-  (scan p95 ≈ 0.54 s per image). Clipboard watch was verified end to end:
-  an image carrying an AWS key and an e-mail address placed by another
-  process was intercepted, redacted in 373 ms, logged with the foreground
-  application, and the clipboard afterwards contained the redacted image.
+CTest also exercises the region selector, cancellation, zoom and manual review approval, QR and Code 128 re-scans, strict text policies, Mexican identifiers, conflicting paths, animated images, clipboard changes, and reconstruction of different-sized PDF pages. The PDF test compares page geometry, verifies that selectable text and the source title disappear, inspects masked pixels, and checks an existing export survives a failure on the second page. The PR integration tests use synthetic Git blobs and the native CLI.
 
-Re-run before every release and update this section with the date and
-environment; a metric that regresses below target blocks the release.
+Each CI matrix job tests the packaged scanner on a QR image and a two-page PDF before uploading its archive.

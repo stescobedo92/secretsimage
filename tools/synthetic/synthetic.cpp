@@ -215,6 +215,14 @@ std::vector<SyntheticCase> make_corpus(std::uint64_t seed, int secret_cases, int
                 test_case.secrets.push_back(SecretSpan{static_cast<std::size_t>(line), secret.begin,
                                                        secret.end, secret.kind});
                 test_case.lines.push_back(std::move(secret.text));
+                if (secret.kind == SecretKind::kPrivateKey) {
+                    for (const std::string part :
+                         {"U1lOVEhFVElD", "-----END RSA PRIVATE KEY-----"}) {
+                        test_case.secrets.push_back(
+                            {test_case.lines.size(), 0, part.size(), secret.kind});
+                        test_case.lines.push_back(part);
+                    }
+                }
             } else {
                 test_case.lines.push_back(make_clean_line(rng, rng.range(0, 9)));
             }

@@ -20,7 +20,6 @@ struct AuditRecord {
     std::string input_label;    // file name only (no directory), or "clipboard"
     std::string output_label;   // file name only, or "clipboard"
     std::string foreground_app; // best-effort process name in watch mode, may be empty
-    std::string foreground_window_title;  // may be empty; never includes image text
     int image_width = 0;
     int image_height = 0;
     std::string input_sha256;
@@ -35,6 +34,8 @@ struct AuditRecord {
 // Serializes the record as JSON. Image-derived text is never written, and
 // every emitted string is JSON-escaped.
 [[nodiscard]] std::string audit_to_json(const AuditRecord& record);
+[[nodiscard]] Result<void> append_audit_json_line(const std::filesystem::path &path,
+                                                  const AuditRecord &record);
 [[nodiscard]] Result<void> write_audit_json(const std::filesystem::path& path,
                                             const AuditRecord& record);
 

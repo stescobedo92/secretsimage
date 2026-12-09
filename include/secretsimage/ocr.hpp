@@ -64,14 +64,8 @@ class IOcrEngine {
 // OCR through the `tesseract` command line program using TSV output. This
 // needs no linked dependency, works identically on Windows, Linux and
 // macOS, and isolates native OCR crashes from the host process. The engine
-// only ever invokes a fixed argument vector on a temporary file it created
-// itself, so no user input reaches a shell.
-//
-// Executable resolution for the default `"tesseract"` name, in order: the
-// `SECRETSIMAGE_TESSERACT` environment override, `PATH`, then the standard
-// install locations of the platform installers (on Windows the UB Mannheim
-// installer does not add itself to `PATH` unless asked). An explicitly
-// passed executable is used as-is with no fallback.
+// invokes a trusted absolute executable with anonymous stdin/stdout pipes.
+// A custom install requires an absolute SECRETSIMAGE_TESSERACT path.
 class TesseractCliOcrEngine final : public IOcrEngine {
   public:
     explicit TesseractCliOcrEngine(std::filesystem::path executable = "tesseract");

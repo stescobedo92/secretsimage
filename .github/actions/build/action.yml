@@ -1,0 +1,54 @@
+name: Build and verify secretsimage
+description: Build the native tools and require the OCR and desktop regression tests
+runs:
+  using: composite
+  steps:
+    - name: Install Linux dependencies
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y tesseract-ocr libx11-dev libxcb1-dev libgl1-mesa-dev qt6-base-dev qt6-pdf-dev ninja-build xvfb xauth xdotool
+    - name: Install macOS dependencies
+      if: runner.os == 'macOS'
+      shell: bash
+      run: brew install tesseract ninja
+    - name: Install Windows dependencies
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        choco install -y tesseract ninja
+        "SECRETSIMAGE_TESSERACT=C:\Program Files\Tesseract-OCR\tesseract.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+    - name: Set up MSVC
+      if: runner.os == 'Windows'
+      uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+    - name: Set up Python for the Qt installer
+      if: runner.os != 'Linux'
+      uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      with:
+        python-version: '3.13'
+    - name: Install the Qt SDK
+      if: runner.os != 'Linux'
+      shell: bash
+      run: |
+        python -m pip install --disable-pip-version-check 'aqtinstall @ git+https://github.com/miurahr/aqtinstall.git@4c759852b1108cc801d8e24979136b895b5155d4'
+        if [[ "$RUNNER_OS" == Windows ]]; then host=windows; arch=win64_msvc2022_64; else host=mac; arch=clang_64; fi
+        python -m aqt install-qt "$host" desktop 6.12.1 "$arch" -O "$RUNNER_TEMP/qt" -m qtpdf --archives qtbase
+        python - <<'PY'
+        import os
+        from pathlib import Path
+        prefix, = (p.parents[3] for p in (Path(os.environ["RUNNER_TEMP"]) / "qt").rglob("Qt6Config.cmake"))
+        with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+            print("CMAKE_PREFIX_PATH=" + str(prefix), file=f)
+        with open(os.environ["GITHUB_PATH"], "a", encoding="utf-8") as f:
+            print(prefix / "bin", file=f)
+        PY
+    - name: Build and run mandatory suites
+      shell: bash
+      env:
+        SECRETSIMAGE_REQUIRE_OCR: '1'
+      run: |
+        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+        cmake --build build --parallel 4
+        ctest --test-dir build --output-on-failure
+        if [[ -f build/secretsimage.exe ]]; then build/secretsimage.exe version; else build/secretsimage version; fi

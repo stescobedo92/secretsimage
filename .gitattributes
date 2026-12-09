@@ -4,3 +4,11 @@
 *.jpg binary
 *.jpeg binary
 *.bmp binary
+*.apng binary
+*.gif binary
+*.pdf binary
+*.tar.gz binary
+
+# Keep pinned upstream sources and licenses byte-for-byte.
+third_party/stb/** -whitespace
+third_party/qhotkey/** -whitespace

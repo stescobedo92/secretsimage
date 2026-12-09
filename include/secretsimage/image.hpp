@@ -19,6 +19,13 @@ enum class ImageFormat { kPng, kJpeg, kBmp };
 // cannot leak metadata that was present in the input file.
 class Image {
   public:
+    static constexpr std::size_t max_encoded_bytes = 128U * 1024U * 1024U;
+    static constexpr std::int64_t max_pixels = 32'000'000;
+    [[nodiscard]] static constexpr bool valid_size(int width, int height) noexcept {
+        return width > 0 && height > 0 && width <= 32768 && height <= 32768 &&
+               static_cast<std::int64_t>(width) * height <= max_pixels;
+    }
+    void flatten_on_white() noexcept;
     Image() = default;
     Image(int width, int height, Color fill = Color{0, 0, 0, 255});
 

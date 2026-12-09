@@ -16,7 +16,10 @@ struct PipelineOptions {
     DetectorConfig detector;
     RedactionOptions redaction;
     OcrOptions ocr;
+    bool require_text = false;
 };
+
+Result<PipelineOptions> read_profile(const std::filesystem::path &path);
 
 struct PipelineResult {
     std::vector<Finding> findings;
@@ -28,18 +31,23 @@ struct PipelineResult {
 // OCR + detection only. When options.ocr.upscale_factor > 1 the OCR runs
 // at native scale AND upscaled, and the findings are merged: each scale
 // recovers text the other mangles (measured on the synthetic matrix).
-[[nodiscard]] Result<std::vector<Finding>> detect_with_ocr(const Image& image,
-                                                           IOcrEngine& ocr_engine,
-                                                           const PipelineOptions& options = {});
+// A private review UI may request manual inspection when required text is
+// absent. Known findings are retained. All other analysis errors still fail.
+[[nodiscard]] Result<std::vector<Finding>> detect_with_ocr(const Image &image,
+                                                           IOcrEngine &ocr_engine,
+                                                           const PipelineOptions &options = {},
+                                                           bool *needs_text_review = nullptr);
 
 // OCR -> detect -> solid-fill, in place. On any error the image is left
 // unmodified so callers can fail closed (block the paste/upload) instead
 // of silently passing the original through.
-[[nodiscard]] Result<PipelineResult> redact_with_ocr(Image& image, IOcrEngine& ocr_engine,
-                                                     const PipelineOptions& options = {});
+[[nodiscard]] Result<PipelineResult> redact_with_ocr(Image &image, IOcrEngine &ocr_engine,
+                                                     const PipelineOptions &options = {},
+                                                     bool *needs_text_review = nullptr);
 
 // Same pipeline with caller-provided OCR words. Used by the metrics harness
-// with ground-truth words and by embedders that run their own OCR.
+// with ground-truth words and by embedders that run their own OCR. Incomplete
+// analysis throws std::runtime_error before changing the image.
 [[nodiscard]] PipelineResult redact_with_words(Image& image, const OcrResult& ocr,
                                                const PipelineOptions& options = {});
 
