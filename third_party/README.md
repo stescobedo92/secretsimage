@@ -11,6 +11,6 @@ The application uses the following third-party components. The codec and recogni
 | QHotkey | `qhotkey/` | BSD-3-Clause | Platform shortcut backends from [4e3a244](https://github.com/Skycoder42/QHotkey/tree/4e3a244d87f1f7e741e1395f2ffe825f3a8ada45). |
 | Qt 6 and Qt PDF | system or bundled shared libraries | LGPL-3.0 / GPL-3.0 and component-specific licenses | Bundled kits include SDK SPDX manifests. The build workflow records the exact kit. [Qt sources and notices](https://www.qt.io/development/open-source-lgpl-obligations) |
 
-The local stb PNG reader uses its fixed-size inflation API with an exact scanline budget for both sequential and Adam7 images. Preserve this change on codec updates.
+The local stb PNG reader uses its fixed-size inflation API with an exact scanline budget for both sequential and Adam7 images. The stb allocator enforces a shared 768 MiB decoder limit, including concurrent reads and transient reallocation. Preserve both limits on codec updates.
 
 Tesseract is a separate executable. Tests use small synthetic fixtures with fabricated content. To reproduce the ZXing source archive from the pinned checkout run `git archive --format=tar.gz --prefix=zxing/ -o zxing-readers.tar.gz HEAD core LICENSE zxing.cmake`.

@@ -8,6 +8,7 @@
 #include <QPdfWriter>
 #include <QTemporaryDir>
 
+#include "../src/stb_decode_memory.hpp"
 #include "secretsimage/clipboard.hpp"
 #include "secretsimage/document.hpp"
 #include "secretsimage/files.hpp"
@@ -57,6 +58,29 @@ void write_text(const Path &path, const QByteArray &text) {
     CHECK(file.write(text) == text.size());
 }
 } // namespace
+
+TEST_CASE("the native decoder budget counts concurrent allocations and preserves failed resizes") {
+    detail::DecodeMemory memory(256);
+    auto *first = static_cast<unsigned char *>(memory.resize(nullptr, 96));
+    auto *second = memory.resize(nullptr, 96);
+    CHECK(first && second);
+    *first = 17;
+    CHECK(!memory.resize(nullptr, 96));
+    CHECK(!memory.resize(first, 192));
+    CHECK(*first == 17);
+    memory.release(second);
+    CHECK(memory.resize(first, 48) == first);
+    memory.release(first);
+    auto *reused = memory.resize(nullptr, 192);
+    CHECK(reused);
+    CHECK(!memory.resize(reused, 0));
+    auto *small = static_cast<unsigned char *>(memory.resize(nullptr, 16));
+    CHECK(small);
+    *small = 9;
+    auto *larger = static_cast<unsigned char *>(memory.resize(small, 96));
+    CHECK(larger && *larger == 9);
+    memory.release(larger);
+}
 
 TEST_CASE("partial overlap retains every sensitive pixel and contained duplicates collapse") {
     const std::vector<Finding> hits{{SecretKind::kEmail, {5, 4, 30, 12}, 8},

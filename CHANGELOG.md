@@ -10,7 +10,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Security
 
-- Bound PNG inflation to the exact scanline geometry and reject multi-picture JPEG inputs. Publication checks verify opaque, canonical image bytes.
+- Bound PNG inflation to the exact scanline geometry, cap native image decoder allocations across the process and reject multi-picture JPEG inputs. Publication checks verify opaque, canonical image bytes.
 - Pair PEM delimiters by label, reconstruct fragmented regional and team identifiers, and require OCR evidence in configured regions.
 - Update ZXing-C++ to 3.2.2 and send uncertain barcode regions to private review.
 - Isolate PDF parsing and rendering behind memory and document deadlines. Keep prior output intact on failure.
