@@ -1,4 +1,13 @@
 #include "secretsimage/audit.hpp"
+#include <algorithm>
+#include <fcntl.h>
+#ifdef _WIN32
+#include <io.h>
+#include <windows.h>
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include "secretsimage/files.hpp"
 #include <chrono>
@@ -68,6 +77,10 @@ std::string audit_to_json(const AuditRecord& record) {
     out << "  \"foreground_app\": \"" << json_escape(record.foreground_app) << "\",\n";
     out << "  \"image_width\": " << record.image_width << ",\n";
     out << "  \"image_height\": " << record.image_height << ",\n";
+    out << "  \"approval\": \"" << json_escape(record.approval) << "\",\n";
+    out << "  \"profile_sha256\": \"" << json_escape(record.profile_sha256) << "\",\n";
+    out << "  \"input_hash_kind\": \"" << json_escape(record.input_hash_kind) << "\",\n";
+    out << "  \"output_hash_kind\": \"" << json_escape(record.output_hash_kind) << "\",\n";
     out << "  \"input_sha256\": \"" << json_escape(record.input_sha256) << "\",\n";
     out << "  \"output_sha256\": \"" << json_escape(record.output_sha256) << "\",\n";
     out << "  \"elapsed_ms\": " << record.elapsed_ms << ",\n";
@@ -94,17 +107,74 @@ std::string audit_to_json(const AuditRecord& record) {
     return out.str();
 }
 
-Result<void> append_audit_json_line(const std::filesystem::path &path, const AuditRecord &record) {
-    // JSON Lines: the pretty-printed record with whitespace collapsed.
-    std::string json = audit_to_json(record);
-    std::string compact;
-    compact.reserve(json.size());
-    for (char ch : json)
-        compact += (ch == '\n' ? ' ' : ch);
-    std::ofstream out(path, std::ios::binary | std::ios::app);
-    if (!(out << compact << '\n' << std::flush))
-        return failure(ErrorCode::kIoError, "cannot persist clipboard audit");
+Result<void> AuditLog::open(const Path &path) {
+    if (file_.isOpen())
+        return failure(ErrorCode::kIoError, "audit log already open");
+#ifdef _WIN32
+    HANDLE handle = CreateFileW(path.c_str(), FILE_APPEND_DATA | FILE_READ_ATTRIBUTES,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                                FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (handle == INVALID_HANDLE_VALUE)
+        return failure(ErrorCode::kIoError, "cannot open audit log");
+    if (GetFileType(handle) != FILE_TYPE_DISK || !GetFileInformationByHandle(handle, &info) ||
+        info.nNumberOfLinks != 1 ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) {
+        CloseHandle(handle);
+        return failure(ErrorCode::kIoError, "unsafe audit destination");
+    }
+    const int fd =
+        _open_osfhandle(reinterpret_cast<intptr_t>(handle), _O_WRONLY | _O_BINARY | _O_APPEND);
+    if (fd < 0)
+        CloseHandle(handle);
+#else
+    const auto directory = std::filesystem::absolute(path).parent_path();
+    const int parent = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (parent < 0)
+        return failure(ErrorCode::kIoError, "cannot open audit directory");
+    struct stat info{};
+    const bool safe = ::fstat(parent, &info) == 0 && info.st_uid == ::geteuid() &&
+                      (info.st_mode & (S_IWGRP | S_IWOTH)) == 0;
+    const int fd =
+        safe ? ::openat(parent, path.filename().c_str(),
+                        O_CREAT | O_WRONLY | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600)
+             : -1;
+    ::close(parent);
+    if (fd >= 0 && (::fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_uid != ::geteuid() ||
+                    info.st_nlink != 1)) {
+        ::close(fd);
+        return failure(ErrorCode::kIoError, "unsafe audit destination");
+    }
+#endif
+    if (fd < 0)
+        return failure(ErrorCode::kIoError, "cannot securely open audit destination");
+    if (!file_.open(fd, QIODevice::WriteOnly | QIODevice::Unbuffered,
+                    QFileDevice::AutoCloseHandle)) {
+#ifdef _WIN32
+        _close(fd);
+#else
+        ::close(fd);
+#endif
+        return failure(ErrorCode::kIoError, "cannot attach audit descriptor");
+    }
     return {};
+}
+
+Result<void> AuditLog::append(const AuditRecord &record) {
+    auto json = audit_to_json(record);
+    std::replace(json.begin(), json.end(), '\n', ' ');
+    json.push_back('\n');
+    const auto length = static_cast<qint64>(json.size());
+    if (file_.write(json.data(), length) != length || !file_.flush())
+        return failure(ErrorCode::kIoError, "cannot persist audit record");
+    return {};
+}
+
+Result<void> append_audit_json_line(const Path &path, const AuditRecord &record) {
+    AuditLog log;
+    if (auto open = log.open(path); !open)
+        return open;
+    return log.append(record);
 }
 
 Result<void> write_audit_json(const std::filesystem::path &path, const AuditRecord &record) {

@@ -1,0 +1,8 @@
+/.github/workflows/ @stescobedo92
+/.github/actions/ @stescobedo92
+/.github/CODEOWNERS @stescobedo92
+/.github/image-review.json @stescobedo92
+/.github/profiles/ @stescobedo92
+/.secretsimage.json @stescobedo92
+/tools/scan_pr.py @stescobedo92
+/tools/install_image_hook.py @stescobedo92

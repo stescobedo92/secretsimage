@@ -2,6 +2,22 @@
 #include "secretsimage/files.hpp"
 
 #include <QBuffer>
+#include <QCoreApplication>
+#include <QDir>
+#include <QProcess>
+#include <array>
+#include <chrono>
+#include <cstdio>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#include <windows.h>
+#else
+#include <sys/resource.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#endif
+#endif
 #include <QPainter>
 #include <QPdfDocument>
 #include <QPdfWriter>
@@ -29,13 +45,109 @@ QImage to_qimage(const Image &image) {
         .copy();
 }
 
-Result<int> redact_pdf(const Path &input, const Path &output, IOcrEngine &engine,
-                       const PipelineOptions &options) {
-    if (auto paths = validate_destinations({input}, {output}); !paths)
-        return std::unexpected(paths.error());
+namespace {
+constexpr int max_pages = 200;
+constexpr std::int64_t max_document_pixels = 200'000'000;
+constexpr std::uint64_t renderer_memory = 1024ULL * 1024 * 1024;
+constexpr std::uint32_t stream_version = 0x53495031;
+using Clock = std::chrono::steady_clock;
+
+QSize raster_size(const QSizeF &points) {
+    if (!std::isfinite(points.width()) || !std::isfinite(points.height()) || points.width() <= 0 ||
+        points.height() <= 0 || points.width() > 16384 || points.height() > 16384)
+        return {};
+    return {static_cast<int>(std::ceil(points.width() * 2)),
+            static_cast<int>(std::ceil(points.height() * 2))};
+}
+
+class PdfRenderer {
+  public:
+    explicit PdfRenderer(Clock::time_point caller_deadline)
+        : deadline(std::min(caller_deadline, Clock::now() + std::chrono::minutes(5))) {}
+    const Clock::time_point deadline;
+    QProcess child;
+
+    ~PdfRenderer() {
+        if (child.state() != QProcess::NotRunning) {
+            child.kill();
+            child.waitForFinished(5000);
+        }
+    }
+
+    bool within_budget() const {
+#ifdef __APPLE__
+        // Darwin does not enforce RLIMIT_AS. Check the worker's physical footprint.
+        if (child.state() == QProcess::Running) {
+            rusage_info_v2 usage{};
+            if (proc_pid_rusage(static_cast<int>(child.processId()), RUSAGE_INFO_V2,
+                                reinterpret_cast<rusage_info_t *>(&usage)) == 0) {
+                if (usage.ri_phys_footprint > renderer_memory)
+                    return false;
+            } else if (errno != ESRCH) {
+                return false;
+            }
+        }
+#endif
+        return Clock::now() < deadline;
+    }
+
+    bool receive(void *destination, std::size_t length) {
+        auto *out = static_cast<char *>(destination);
+        const auto limit = std::min(deadline, Clock::now() + std::chrono::seconds(45));
+        while (length > 0 && Clock::now() < limit && within_budget()) {
+            const auto count = child.read(out, static_cast<qint64>(length));
+            if (count < 0)
+                return false;
+            if (count > 0) {
+                out += count;
+                length -= static_cast<std::size_t>(count);
+            } else {
+                if (child.state() == QProcess::NotRunning)
+                    return false;
+                child.waitForReadyRead(50);
+            }
+        }
+        return length == 0;
+    }
+};
+} // namespace
+
+// Called only by the renderer subprocess, before opening the untrusted document.
+bool limit_pdf_renderer() {
+#ifdef _WIN32
+    // The job handle is intentionally held until this worker exits.
+    static HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags =
+        JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_PROCESS_TIME;
+    limits.BasicLimitInformation.PerProcessUserTimeLimit.QuadPart = 180LL * 10000000;
+    limits.ProcessMemoryLimit = static_cast<SIZE_T>(renderer_memory);
+    if (_setmode(_fileno(stdin), _O_BINARY) < 0 || _setmode(_fileno(stdout), _O_BINARY) < 0)
+        return false;
+    return job &&
+           SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits,
+                                   sizeof(limits)) &&
+           AssignProcessToJobObject(job, GetCurrentProcess());
+#else
+    const auto cap = [](int resource, rlim_t maximum) {
+        struct rlimit limit{};
+        if (getrlimit(resource, &limit) != 0)
+            return false;
+        limit.rlim_cur = std::min(limit.rlim_cur, maximum);
+        return setrlimit(resource, &limit) == 0;
+    };
+#ifndef __APPLE__
+    if (!cap(RLIMIT_AS, renderer_memory))
+        return false;
+#endif
+    return cap(RLIMIT_CPU, 180);
+#endif
+}
+
+int stream_pdf_pages(const Path &input) {
     auto bytes = read_bytes(input, Image::max_encoded_bytes);
     if (!bytes)
-        return std::unexpected(bytes.error());
+        return 1;
     QBuffer buffer;
     buffer.setData(QByteArray::fromRawData(reinterpret_cast<const char *>(bytes->data()),
                                            static_cast<qsizetype>(bytes->size())));
@@ -43,9 +155,61 @@ Result<int> redact_pdf(const Path &input, const Path &output, IOcrEngine &engine
     QPdfDocument source(nullptr);
     source.load(&buffer);
     const int pages = source.pageCount();
-    if (source.status() != QPdfDocument::Status::Ready || pages <= 0 || pages > 200)
-        return failure(ErrorCode::kDecodeError,
-                       "PDF must be readable, unlocked and contain 1 to 200 pages");
+    if (source.status() != QPdfDocument::Status::Ready || pages < 1 || pages > max_pages)
+        return 1;
+    const std::array<std::uint32_t, 2> header{stream_version, static_cast<std::uint32_t>(pages)};
+    if (std::fwrite(header.data(), 1, sizeof(header), stdout) != sizeof(header) ||
+        std::fflush(stdout))
+        return 1;
+    std::int64_t total = 0;
+    for (int page = 0; page < pages; ++page) {
+        if (std::fgetc(stdin) != 'R')
+            return 1;
+        const auto points = source.pagePointSize(page);
+        const auto pixels = raster_size(points);
+        if (!Image::valid_size(pixels.width(), pixels.height()))
+            return 1;
+        total += static_cast<std::int64_t>(pixels.width()) * pixels.height();
+        if (total > max_document_pixels)
+            return 1;
+        const auto raster = source.render(page, pixels).convertToFormat(QImage::Format_RGBA8888);
+        if (raster.isNull() || raster.size() != pixels ||
+            raster.bytesPerLine() != pixels.width() * 4)
+            return 1;
+        const std::array<double, 2> geometry{points.width(), points.height()};
+        const auto size = static_cast<std::size_t>(raster.sizeInBytes());
+        if (std::fwrite(geometry.data(), 1, sizeof(geometry), stdout) != sizeof(geometry) ||
+            std::fwrite(raster.constBits(), 1, size, stdout) != size || std::fflush(stdout))
+            return 1;
+    }
+    return 0;
+}
+
+Result<int> redact_pdf(const Path &input, const Path &output, IOcrEngine &engine,
+                       const PipelineOptions &options) {
+    if (auto paths = validate_destinations({input}, {output}); !paths)
+        return std::unexpected(paths.error());
+    PdfRenderer renderer(options.ocr.deadline);
+    if (!renderer.within_budget())
+        return failure(ErrorCode::kIndeterminate, "PDF document deadline exceeded");
+    const auto binary = QDir(QCoreApplication::applicationDirPath())
+                            .filePath(
+#ifdef _WIN32
+                                "secretsimage.exe"
+#else
+                                "secretsimage"
+#endif
+                            );
+    renderer.child.setStandardErrorFile(QProcess::nullDevice());
+    renderer.child.start(binary, {"_render-pdf", qpath(std::filesystem::absolute(input))});
+    std::array<std::uint32_t, 2> header{};
+    if (!renderer.child.waitForStarted(5000) || !renderer.receive(header.data(), sizeof(header)) ||
+        header[0] != stream_version || header[1] == 0 || header[1] > max_pages)
+        return failure(ErrorCode::kIndeterminate,
+                       "PDF renderer could not safely open this document");
+    const int pages = static_cast<int>(header[1]);
+    auto page_options = options;
+    page_options.ocr.deadline = std::min(page_options.ocr.deadline, renderer.deadline);
     StagedOutput stage(output);
     if (auto open = stage.open(); !open)
         return std::unexpected(open.error());
@@ -56,22 +220,25 @@ Result<int> redact_pdf(const Path &input, const Path &output, IOcrEngine &engine
         QPainter painter;
         std::int64_t total_pixels = 0;
         for (int page = 0; page < pages; ++page) {
-            const QSizeF points = source.pagePointSize(page);
-            if (!points.isValid() || !std::isfinite(points.width()) ||
-                !std::isfinite(points.height()) || points.width() > 16384 ||
-                points.height() > 16384)
-                return failure(ErrorCode::kDecodeError, "invalid PDF page geometry");
-            const QSize pixels(static_cast<int>(std::ceil(points.width() * 2)),
-                               static_cast<int>(std::ceil(points.height() * 2)));
+            std::array<double, 2> geometry{};
+            if (renderer.child.write("R", 1) != 1 ||
+                !renderer.receive(geometry.data(), sizeof(geometry)))
+                return failure(ErrorCode::kIndeterminate, "PDF page exceeded the renderer budget");
+            const QSizeF points(geometry[0], geometry[1]);
+            const QSize pixels = raster_size(points);
+            if (!Image::valid_size(pixels.width(), pixels.height()))
+                return failure(ErrorCode::kIndeterminate, "invalid rendered PDF geometry");
             total_pixels += static_cast<std::int64_t>(pixels.width()) * pixels.height();
-            if (!Image::valid_size(pixels.width(), pixels.height()) || total_pixels > 200'000'000)
-                return failure(ErrorCode::kDecodeError, "PDF exceeds the raster budget");
-            auto image = from_qimage(source.render(page, pixels));
-            if (!image)
-                return std::unexpected(image.error());
-            if (auto result = redact_with_ocr(*image, engine, options); !result)
+            if (total_pixels > max_document_pixels)
+                return failure(ErrorCode::kIndeterminate, "PDF exceeds the raster budget");
+            Image image(pixels.width(), pixels.height());
+            if (!renderer.receive(image.pixels().data(), image.pixels().size()))
+                return failure(ErrorCode::kIndeterminate, "PDF page rendering did not complete");
+            if (auto result = redact_with_ocr(image, engine, page_options); !result)
                 return failure(result.error().code,
                                "page " + std::to_string(page + 1) + ": " + result.error().message);
+            if (!renderer.within_budget())
+                return failure(ErrorCode::kIndeterminate, "PDF document deadline exceeded");
             QPageLayout layout(QPageSize(points, QPageSize::Point, {}, QPageSize::ExactMatch),
                                QPageLayout::Portrait, {}, QPageLayout::Point);
             layout.setMode(QPageLayout::FullPageMode);
@@ -79,11 +246,16 @@ Result<int> redact_pdf(const Path &input, const Path &output, IOcrEngine &engine
                 (page == 0 ? !painter.begin(&writer) : !writer.newPage()))
                 return failure(ErrorCode::kEncodeError, "cannot create PDF page");
             painter.setRenderHint(QPainter::LosslessImageRendering);
-            painter.drawImage(QRect(0, 0, writer.width(), writer.height()), to_qimage(*image));
+            painter.drawImage(QRect(0, 0, writer.width(), writer.height()), to_qimage(image));
         }
         if (!painter.end())
             return failure(ErrorCode::kEncodeError, "failed to finalize PDF");
     }
+    renderer.child.closeWriteChannel();
+    if ((renderer.child.state() != QProcess::NotRunning && !renderer.child.waitForFinished(5000)) ||
+        renderer.child.exitStatus() != QProcess::NormalExit || renderer.child.exitCode() != 0 ||
+        !renderer.within_budget())
+        return failure(ErrorCode::kIndeterminate, "PDF renderer did not finish within its budget");
     if (auto commit = stage.commit(); !commit)
         return std::unexpected(commit.error());
     return pages;

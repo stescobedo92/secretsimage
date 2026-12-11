@@ -151,7 +151,8 @@ Result<void> publish(const Image &image) {
 }
 
 bool review(Image &image, const PipelineResult &result, bool manual, const Path &source,
-            const Path &output, const Path &audit_path) {
+            const Path &output, const WatchOptions &options, AuditLog &log,
+            const std::string &input_hash) {
     QDialog dialog;
     dialog.setWindowTitle("Review protected image");
     dialog.resize(920, 650);
@@ -189,8 +190,9 @@ bool review(Image &image, const PipelineResult &result, bool manual, const Path 
         status.setText("Add a manual mask before approving an incompletely analyzed image.");
         return false;
     };
-    auto audit = [&](const char *destination) {
-        if (audit_path.empty())
+    auto audit = [&](const std::string &destination, const std::string &hash,
+                     const char *hash_kind) {
+        if (!log.is_open())
             return;
         AuditRecord record;
         record.timestamp_utc = utc_now_iso8601();
@@ -198,14 +200,22 @@ bool review(Image &image, const PipelineResult &result, bool manual, const Path 
         record.source = "review";
         record.input_label = source.empty() ? "capture" : source.filename().string();
         record.output_label = destination;
-        record.output_sha256 = sha256_hex(image.pixels());
+        record.approval = manual                 ? "manual_incomplete"
+                          : view.masks().empty() ? "reviewed"
+                                                 : "manual_masks";
+        record.profile_sha256 = options.pipeline.profile_sha256;
+        record.input_hash_kind = source.empty() ? "rgba8" : "file_bytes";
+        record.input_sha256 = input_hash;
+        record.output_hash_kind = hash_kind;
+        record.output_sha256 = hash;
+        record.elapsed_ms = result.elapsed_ms;
         record.image_width = image.width();
         record.image_height = image.height();
         record.findings = result.findings;
         record.painted_boxes = result.painted_boxes;
         record.painted_boxes.insert(record.painted_boxes.end(), view.masks().begin(),
                                     view.masks().end());
-        if (auto logged = append_audit_json_line(audit_path, record); !logged)
+        if (auto logged = log.append(record); !logged)
             QMessageBox::warning(&dialog, "Audit write failed",
                                  QString::fromStdString(logged.error().message));
     };
@@ -217,7 +227,7 @@ bool review(Image &image, const PipelineResult &result, bool manual, const Path 
             return;
         }
         copied = true;
-        audit("clipboard");
+        audit("clipboard", sha256_hex(image.pixels()), "rgba8");
         status.setText(
             "Protected image copied. On X11 keep this application open until you paste.");
     });
@@ -235,16 +245,19 @@ bool review(Image &image, const PipelineResult &result, bool manual, const Path 
         std::vector<Path> inputs;
         if (!source.empty())
             inputs.push_back(source);
-        if (!audit_path.empty())
-            inputs.push_back(audit_path);
+        if (!options.audit_log_path.empty())
+            inputs.push_back(options.audit_log_path);
+        if (!options.profile_path.empty())
+            inputs.push_back(options.profile_path);
+        std::string output_hash;
         auto written = validate_destinations(inputs, {path});
         if (written)
-            written = image.save_file(path);
+            written = image.save_file(path, 90, log.is_open() ? &output_hash : nullptr);
         if (!written) {
             status.setText(QString::fromStdString(written.error().message));
             return;
         }
-        audit("file");
+        audit(qpath(path.filename()).toStdString(), output_hash, "file_bytes");
         status.setText("Protected image saved.");
     });
     QTimer::singleShot(0, &dialog, [&] { view.fitInView(view.sceneRect(), Qt::KeepAspectRatio); });
@@ -268,7 +281,14 @@ int run_desktop(bool resident, bool observe, const Path &input, const Path &outp
         std::cerr << "Install Tesseract OCR or set SECRETSIMAGE_TESSERACT to its absolute path.\n";
         return 1;
     }
-    auto prepare = [&](Image image) {
+    AuditLog log;
+    if (!options.audit_log_path.empty()) {
+        if (auto status = log.open(options.audit_log_path); !status) {
+            std::cerr << status.error().message << '\n';
+            return 1;
+        }
+    }
+    auto prepare = [&](Image image, const std::string &input_hash) {
         bool needs_text_review = false;
         auto result = redact_with_ocr(image, *engine, options.pipeline, &needs_text_review);
         if (!result) {
@@ -276,16 +296,21 @@ int run_desktop(bool resident, bool observe, const Path &input, const Path &outp
                                  QString::fromStdString(result.error().message));
             return 1;
         }
-        review(image, *result, needs_text_review, input, output, options.audit_log_path);
+        review(image, *result, needs_text_review, input, output, options, log, input_hash);
         return 0;
     };
     if (!input.empty()) {
-        auto image = Image::load_file(input);
+        auto bytes = read_bytes(input, Image::max_encoded_bytes);
+        if (!bytes) {
+            std::cerr << bytes.error().message << '\n';
+            return 1;
+        }
+        auto image = Image::decode(*bytes);
         if (!image) {
             std::cerr << image.error().message << '\n';
             return 1;
         }
-        return prepare(std::move(*image));
+        return prepare(std::move(*image), log.is_open() ? sha256_hex(*bytes) : std::string{});
     }
     auto capture = [&] {
         auto *screen = QGuiApplication::screenAt(QCursor::pos());
@@ -310,7 +335,8 @@ int run_desktop(bool resident, bool observe, const Path &input, const Path &outp
             std::cerr << image.error().message << '\n';
             return 1;
         }
-        return prepare(std::move(*image));
+        const auto hash = log.is_open() ? sha256_hex(image->pixels()) : std::string{};
+        return prepare(std::move(*image), hash);
     };
     if (!resident)
         return capture();
@@ -328,7 +354,8 @@ int run_desktop(bool resident, bool observe, const Path &input, const Path &outp
         observer_options.on_review_ready = [&](const Image &sanitized,
                                                const PipelineResult &result) {
             Image editable = sanitized;
-            return review(editable, result, false, {}, {}, options.audit_log_path);
+            return review(editable, result, false, {}, {}, options, log,
+                          result.input_raster_sha256);
         };
         observer_options.audit_log_path.clear(); // review records each actual publication
         ClipboardWatcher watcher(std::move(*clipboard), *engine, std::move(observer_options));

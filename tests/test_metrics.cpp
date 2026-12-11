@@ -21,6 +21,7 @@ namespace {
 using namespace secretsimage;  // NOLINT -- test translation unit
 
 struct Metrics {
+    std::size_t review_count = 0;
     std::size_t secret_total = 0;
     std::size_t secret_covered = 0;
     std::size_t token_secret_total = 0;
@@ -52,8 +53,15 @@ void evaluate_rendering(const synthetic::RenderOptions& render, Metrics& metrics
     for (const synthetic::SyntheticCase& test_case : corpus) {
         synthetic::RenderedCase rendered = synthetic::render_case(test_case, render);
         const auto start = std::chrono::steady_clock::now();
+        bool needs_review = false;
         const PipelineResult result =
-            redact_with_words(rendered.image, rendered.ground_truth, {});
+            redact_with_words(rendered.image, rendered.ground_truth, {}, &needs_review);
+        if (needs_review) {
+            ++metrics.review_count;
+            CHECK(std::ranges::any_of(result.findings, [](const Finding &hit) {
+                return hit.kind == SecretKind::kUncertainBarcode;
+            }));
+        }
         const auto elapsed = std::chrono::duration<double, std::milli>(
                                  std::chrono::steady_clock::now() - start)
                                  .count();
@@ -122,6 +130,7 @@ TEST_CASE("metrics: recall, residual leak, over-redaction and latency meet targe
                   static_cast<double>(metrics.clean_word_total);
     const double p95 = percentile95(metrics.latencies_ms);
 
+    std::cout << "[metrics] private previews requiring review=" << metrics.review_count << "\n";
     std::cout << "[metrics] secrets " << metrics.secret_covered << '/' << metrics.secret_total
               << " recall=" << recall << " token_recall=" << token_recall << " (" << metrics.token_secret_covered
               << '/' << metrics.token_secret_total << ")"

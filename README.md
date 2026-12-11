@@ -43,6 +43,8 @@ tag that matches `CMakeLists.txt` and `CHANGELOG.md` builds, tests and
 publishes all three platforms. Every other commit is built and tested by
 CI on the same three OSes, and the binaries are kept as run artifacts.
 
+Before sharing screenshots through Git, install the local pre-push checker and use the protected image workflow. [Local and repository setup](docs/USAGE.md#before-pushing-screenshots)
+
 Install Tesseract OCR with its English language data. Windows and macOS archives include the Qt runtime. On Ubuntu, install `tesseract-ocr libqt6pdf6 libqt6widgets6 libqt6gui6 libx11-6`.
 
 ## Modes

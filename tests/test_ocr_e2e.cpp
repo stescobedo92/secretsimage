@@ -4,6 +4,7 @@
 // recoverable. Coverage of the ground-truth secret boxes is measured too.
 // Skipped when Tesseract is absent so the unit suite stays hermetic; CI
 // installs Tesseract explicitly.
+#include <algorithm>
 #include <iostream>
 
 #include "secretsimage/ocr.hpp"
@@ -31,7 +32,8 @@ TEST_CASE_TAG("ocr e2e: no secret survives redaction under a second OCR pass", "
             const Image original = rendered.image;
             const Color background = original.pixel_at(0, 0);
             auto result = redact_with_ocr(rendered.image, engine, {});
-            CHECK(result.has_value());
+            CHECK_MSG(result.has_value(),
+                      test_case.name << " at " << font_px << " px: " << result.error().message);
             for (const Box& box : result->painted_boxes) {
                 CHECK(rendered.image.is_solid(box, Color{0, 0, 0, 255}));
             }
@@ -83,4 +85,20 @@ TEST_CASE_TAG("ocr e2e: no secret survives redaction under a second OCR pass", "
     // tokens/keys on real screenshots. This synthetic floor guards against
     // regressions of the OCR leg without pretending OCR is infallible.
     CHECK_MSG(coverage >= 0.90, "real-OCR ground-truth coverage regressed below 90%");
+}
+
+TEST_CASE_TAG("regional and team profile detects identifiers with a real OCR engine", "ocr") {
+    TesseractCliOcrEngine engine;
+    if (!engine.is_available()) throw testfw::SkipTest("tesseract executable not available");
+    synthetic::SyntheticCase sample{"profile", {"Demo identifiers",
+        "XAXX010101000", "ZEXX010101HDFXXXA0", "TEAM_734ABC"}, {}};
+    auto rendered = synthetic::render_case(sample, synthetic::RenderOptions{24, false, 16});
+    PipelineOptions options;
+    options.detector.mexico = true;
+    options.detector.identifier_prefixes = {"TEAM_"};
+    auto result = detect_with_ocr(rendered.image, engine, options);
+    CHECK_MSG(result, result.error().message);
+    for (auto kind : {SecretKind::kRfc, SecretKind::kCurp, SecretKind::kTeamIdentifier})
+        CHECK_MSG(std::ranges::any_of(*result, [kind](const Finding &hit) { return hit.kind == kind; }),
+                  to_string(kind));
 }

@@ -72,10 +72,13 @@ enum class SecretKind {
     kIban,
     kSsn,
     kHighEntropyToken,
+    kUncertainBarcode,
 };
 
 [[nodiscard]] constexpr const char* to_string(SecretKind kind) noexcept {
     switch (kind) {
+    case SecretKind::kUncertainBarcode:
+        return "uncertain_barcode";
     case SecretKind::kIncompletePrivateKey:
         return "incomplete_private_key";
     case SecretKind::kBarcode:

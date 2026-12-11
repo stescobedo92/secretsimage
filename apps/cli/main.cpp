@@ -8,6 +8,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <algorithm>
 #include <array>
 #include <filesystem>
 #ifdef _WIN32
@@ -36,7 +37,8 @@ void print_usage(std::ostream& out) {
            "Usage:\n"
            "  secretsimage redact <input...> -o <output> [--report <path>] [--fail-on-secret]\n"
            "  secretsimage redact <input...> --output-dir <dir> [--fail-on-secret]\n"
-           "  secretsimage scan [--json] [--require-text] <input...>\n"
+           "  secretsimage scan [--json] [--canonical] [--require-text | --allow-no-text] "
+           "<input...>\n"
            "  secretsimage watch [--observe-clipboard] [--audit-log <path>] [--timeout <seconds>]\n"
            "  secretsimage capture [--audit-log <path>]\n"
            "  secretsimage review <image> [-o <output>]\n"
@@ -64,6 +66,8 @@ struct ParsedArgs {
     bool fail_on_secret = false;
     bool json = false;
     bool stdin_image = false;
+    bool allow_no_text = false;
+    bool canonical = false;
     bool observe = false;
     fs::path profile;
     int poll_ms = 200;
@@ -106,6 +110,10 @@ struct ParsedArgs {
             args.json = true;
         } else if (arg == "--observe-clipboard") {
             args.observe = true;
+        } else if (arg == "--allow-no-text") {
+            args.allow_no_text = true;
+        } else if (arg == "--canonical") {
+            args.canonical = true;
         } else if (arg == "--require-text") {
             args.pipeline.require_text = true;
         } else if (arg == "--profile") {
@@ -121,6 +129,9 @@ struct ParsedArgs {
             args.pipeline.detector.identifier_prefixes =
                 std::move(profile->detector.identifier_prefixes);
             args.pipeline.require_text |= profile->require_text;
+            args.pipeline.profile_sha256 = profile->profile_sha256;
+            args.pipeline.min_text_words = profile->min_text_words;
+            args.pipeline.text_regions = std::move(profile->text_regions);
         } else if (arg == "-o" || arg == "--output") {
             if (!next(value)) return 1;
             args.output = value;
@@ -234,7 +245,7 @@ int run_redact(ParsedArgs& args) {
     return args.fail_on_secret && any_secrets ? 2 : 0;
 }
 
-Result<Image> read_stdin_image() {
+Result<Image> read_stdin_image(OriginalImageInspection &inspection) {
 #ifdef _WIN32
     _setmode(_fileno(stdin), _O_BINARY);
 #endif
@@ -249,7 +260,7 @@ Result<Image> read_stdin_image() {
     }
     if (std::cin.bad())
         return failure(ErrorCode::kIoError, "cannot read standard input");
-    return Image::decode(data);
+    return Image::decode(data, &inspection);
 }
 
 int run_scan(ParsedArgs& args) {
@@ -263,12 +274,18 @@ int run_scan(ParsedArgs& args) {
         return 1;
     }
     auto ocr = make_default_ocr_engine();
+    args.pipeline.require_text |= !args.allow_no_text;
     QJsonArray files;
     bool error = false, incomplete = false, secrets = false;
     for (const auto &input : args.inputs) {
-        auto image = args.stdin_image ? read_stdin_image() : Image::load_file(input);
-        auto hits = image ? detect_with_ocr(*image, *ocr, args.pipeline)
+        OriginalImageInspection inspection{args.canonical};
+        auto image =
+            args.stdin_image ? read_stdin_image(inspection) : Image::load_file(input, &inspection);
+        bool review = false;
+        auto hits = image ? detect_with_ocr(*image, *ocr, args.pipeline, &review)
                           : Result<std::vector<Finding>>(std::unexpected(image.error()));
+        if (hits && hits->empty() && (!inspection.complete || review))
+            hits = failure(ErrorCode::kIndeterminate, "incomplete coverage of the original image");
         QJsonObject file{{"file", qpath(input.filename())}};
         QJsonArray regions;
         if (!hits) {
@@ -280,7 +297,11 @@ int run_scan(ParsedArgs& args) {
                 std::cerr << input << ": " << hits.error().message << '\n';
         } else {
             secrets |= !hits->empty();
-            file["status"] = hits->empty() ? "clean" : "findings";
+            const bool ambiguous = std::ranges::any_of(*hits, [](const Finding &hit) {
+                return hit.kind == SecretKind::kUncertainBarcode;
+            });
+            incomplete |= ambiguous;
+            file["status"] = ambiguous ? "indeterminate" : hits->empty() ? "clean" : "findings";
             for (const auto &hit : *hits) {
                 regions.append(QJsonObject{{"kind", to_string(hit.kind)},
                                            {"x", hit.box.x},
@@ -318,6 +339,13 @@ int main(int argc, char** argv) {
         std::cout << "secretsimage " << secretsimage::kVersion << '\n';
         return 0;
     }
+    if (command == "_render-pdf" && argc == 3) {
+        if (!limit_pdf_renderer())
+            return 1;
+        qputenv("QT_QPA_PLATFORM", "offscreen");
+        QGuiApplication app(argc, argv);
+        return stream_pdf_pages(Path(app.arguments().at(2).toStdU16String()));
+    }
     ParsedArgs args;
     try {
         if (parse_args(argc, argv, 2, args) != 0)
@@ -346,6 +374,7 @@ int main(int argc, char** argv) {
             WatchOptions opts;
             opts.pipeline = args.pipeline;
             opts.audit_log_path = args.audit_log;
+            opts.profile_path = args.profile;
             opts.poll_interval_ms = args.poll_ms;
             opts.timeout_seconds = args.timeout_seconds;
             return run_desktop(command == "watch", args.observe,

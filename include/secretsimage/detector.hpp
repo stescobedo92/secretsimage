@@ -1,5 +1,7 @@
 #pragma once
 
+#include <span>
+
 #include <cstddef>
 #include <vector>
 
@@ -47,6 +49,9 @@ struct Finding {
 // pattern state is immutable after first use.
 [[nodiscard]] std::vector<Finding> detect_secrets(const OcrResult& ocr,
                                                   const DetectorConfig& config = {});
+
+[[nodiscard]] std::vector<Finding> detect_ocr_passes(std::span<const OcrResult> passes,
+                                                     const DetectorConfig &config);
 
 // Removes contained duplicates and sorts all remaining findings in
 // reading order. Used to merge detections from several OCR passes.

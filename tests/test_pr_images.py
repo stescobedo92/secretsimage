@@ -2,14 +2,16 @@
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
+import zlib
 import sys
 from tempfile import TemporaryDirectory
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-from scan_pr import markdown, scan_entries
+from scan_pr import image_signature, markdown, scan_entries
 
 SCANNER = Path(sys.argv.pop(1)).resolve()
 FIXTURES = ROOT / "tests" / "fixtures"
@@ -31,15 +33,42 @@ class PullRequestReview(unittest.TestCase):
             def entry(path, oid, mode=b"100644"):
                 return b":000000 " + mode + b" " + b"0"*40 + b" " + oid + b" A\0" + path + b"\0"
             changes = (entry(b"renamed<sample>.png", image) + entry(b"src/notes.txt", original) +
-                       entry(b"another/link.png", original, b"120000"))
+                       entry(b"another/link.png", original, b"120000") + entry(b"attachment", image))
             rows = scan_entries(directory, changes, SCANNER)
-            self.assertEqual([row["status"] for row in rows], ["findings", "error"])
+            self.assertEqual([row["status"] for row in rows], ["findings", "error", "findings"])
             self.assertIn("qr_code", [hit["kind"] for hit in rows[0]["findings"]])
             self.assertEqual(set(rows[0]["findings"][0]), {"kind", "x", "y", "width", "height"})
             report = markdown(rows)
             self.assertIn("&lt;sample&gt;", report)
             self.assertNotIn("DEMO-ONLY", report)
             self.assertIn("No changed images", markdown(scan_entries(directory, b"", SCANNER)))
+
+    def test_odd_sized_adam7_raster_and_original_policy(self):
+        # A standard interlaced, one-bit, all-white 9x7 image exercises all seven passes.
+        def chunk(kind, data):
+            return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+        width, height = 9, 7
+        raw = bytearray()
+        for x, y, dx, dy in [(0,0,8,8), (4,0,8,8), (0,4,4,8), (2,0,4,4),
+                              (0,2,2,4), (1,0,2,2), (0,1,1,2)]:
+            columns = len(range(x, width, dx))
+            for _ in range(y, height, dy):
+                raw += bytes([0]) + bytes([255]) * ((columns + 7) // 8)
+        image = (b"\x89PNG\r\n\x1a\n" +
+                 chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 1, 0, 0, 0, 1)) +
+                 chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+        self.assertTrue(image_signature(image))
+        def scan(data, *args):
+            return subprocess.run([SCANNER, "scan", "--json", "--stdin", *args], input=data,
+                                  capture_output=True).returncode
+        self.assertEqual(scan(image), 3)
+        self.assertEqual(scan(image, "--allow-no-text"), 0)
+        self.assertEqual(scan(image, "--allow-no-text", "--canonical"), 3)
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "art.png").write_bytes(image)
+            subprocess.run([SCANNER, "redact", root / "art.png", "-o", root / "safe.png"], check=True)
+            self.assertEqual(scan((root / "safe.png").read_bytes(), "--canonical", "--allow-no-text"), 0)
 
     def test_cli_refuses_collisions_and_distinguishes_incomplete_scans(self):
         with TemporaryDirectory() as directory:

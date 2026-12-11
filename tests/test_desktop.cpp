@@ -1,5 +1,6 @@
 #include "desktop.hpp"
 #include "secretsimage/files.hpp"
+#include "secretsimage/sha256.hpp"
 #include "test_framework.hpp"
 #include <QApplication>
 #include <QDialog>
@@ -94,6 +95,34 @@ void test_review() {
     auto audit = QJsonDocument::fromJson(file.readAll()).object();
     CHECK(audit.value("painted_boxes").toArray().size() == 1);
     CHECK(!audit.contains("window_title"));
+    CHECK(audit.value("approval") == "manual_incomplete");
+    CHECK(audit.value("output") == "review.png");
+    CHECK(audit.value("input_sha256").toString().toStdString() ==
+          sha256_hex(*read_bytes(input, Image::max_encoded_bytes)));
+    CHECK(audit.value("output_sha256").toString().toStdString() ==
+          sha256_hex(*read_bytes(output, Image::max_encoded_bytes)));
+    CHECK(audit.value("output_hash_kind") == "file_bytes");
+}
+void test_profile_destination() {
+    QTemporaryDir dir;
+    const Path root(dir.path().toStdU16String());
+    const auto input = root / "source.png", policy = root / "policy.json";
+    CHECK(Image(64, 32, {255, 255, 255, 255}).save_file(input));
+    QFile file(qpath(policy));
+    CHECK(file.open(QIODevice::WriteOnly));
+    const QByteArray profile = R"({"version":1})";
+    CHECK(file.write(profile) == profile.size());
+    file.close();
+    WatchOptions options;
+    options.profile_path = policy;
+    when_visible("Review protected image", [](QDialog *dialog) {
+        for (auto *button : dialog->findChildren<QPushButton *>())
+            if (button->text().startsWith("Save")) button->click();
+        dialog->accept();
+    });
+    CHECK(run_desktop(false, false, input, policy, options) == 0);
+    CHECK(file.open(QIODevice::ReadOnly));
+    CHECK(file.readAll() == profile);
 }
 } // namespace
 
@@ -112,6 +141,7 @@ int main(int argc, char **argv) {
         test_region();
         std::cout << "Region selection and cancel passed." << std::endl;
         test_review();
+        test_profile_destination();
         std::cout << "Private region selection, cancel, zoom, manual approval, export and audit "
                      "passed.\n";
     } catch (const std::exception &e) {

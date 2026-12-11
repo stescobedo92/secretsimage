@@ -1,4 +1,7 @@
+#include <QBuffer>
 #include <QFile>
+#include <QFileInfo>
+#include <QImageWriter>
 #include <QPainter>
 #include <QPdfDocument>
 #include <QPdfSelection>
@@ -39,8 +42,9 @@ class TestClipboard final : public IClipboard {
   public:
     std::uint64_t sequence = 1;
     int writes = 0;
+    Color current = white;
     std::uint64_t change_sequence() override { return sequence; }
-    Result<std::optional<Image>> read_image() override { return Image(180, 80, white); }
+    Result<std::optional<Image>> read_image() override { return Image(180, 80, current); }
     Result<void> write_image(const Image &) override {
         ++writes;
         return {};
@@ -85,6 +89,49 @@ TEST_CASE("complete PEM includes every line and incomplete analysis withholds th
     CHECK(other.is_solid({0, 0, 160, 80}, white));
     ocr.result.words = {word("-----END PRIVATE KEY-----")};
     CHECK(!detect_with_ocr(other, ocr));
+}
+
+TEST_CASE("PEM review requires one matching and unambiguous delimiter pair") {
+    TestOcr ocr;
+    Image image(160, 100, white);
+    const auto header = word("-----BEGIN RSA PRIVATE KEY-----");
+    for (const auto &end :
+         {"-----END EC PRIVATE KEY-----", "note about the end of a private key"}) {
+        ocr.result.words = {header, word("demonstration", 2), word(end, 3)};
+        const auto result = redact_with_ocr(image, ocr);
+        CHECK(!result && result.error().code == ErrorCode::kIndeterminate);
+        CHECK(image.is_solid({0, 0, 160, 100}, white));
+    }
+    ocr.result.words = {header, word("-----BEGIN PRIVATE KEY-----", 2),
+                        word("-----END RSA PRIVATE KEY-----", 3)};
+    CHECK(!redact_with_ocr(image, ocr));
+}
+
+TEST_CASE("original file inspection distinguishes published pixels and container metadata") {
+    Image image(32, 32, white);
+    OriginalImageInspection canonical{true}, normal;
+    const auto png = image.encode(ImageFormat::kPng);
+    CHECK(png && Image::decode(*png, &canonical) && canonical.complete);
+    auto qt_image = to_qimage(image);
+    QByteArray metadata_png;
+    QBuffer buffer(&metadata_png);
+    CHECK(buffer.open(QIODevice::WriteOnly));
+    QImageWriter writer(&buffer, "png");
+    writer.setText("Author", "fixture");
+    CHECK(writer.write(qt_image));
+    const auto bytes = std::span(reinterpret_cast<const std::uint8_t *>(metadata_png.constData()),
+                                 static_cast<std::size_t>(metadata_png.size()));
+    CHECK(Image::decode(bytes, &normal) && !normal.complete);
+    CHECK(Image::decode(bytes, &canonical) && !canonical.complete);
+    auto jpeg = image.encode(ImageFormat::kJpeg);
+    CHECK(jpeg && Image::decode(*jpeg, &normal) && normal.complete);
+    CHECK(Image::decode(*jpeg, &canonical) && !canonical.complete);
+    // An MPF directory identifies a multi-picture file even before loading pixels.
+    jpeg->insert(jpeg->begin() + 2, {0xff, 0xe2, 0, 6, 'M', 'P', 'F', 0});
+    auto multi = Image::decode(*jpeg);
+    CHECK(!multi && multi.error().code == ErrorCode::kIndeterminate);
+    image.set_pixel(2, 3, {255, 0, 0, 0});
+    CHECK(Image::decode(*image.encode(ImageFormat::kPng), &canonical) && !canonical.complete);
 }
 
 TEST_CASE("OCR and JPEG use the same opaque raster and strict scans fail closed") {
@@ -138,6 +185,46 @@ TEST_CASE("versioned team policy recognizes Mexican IDs and validates CLABE chec
         write_text(policy, invalid);
         CHECK(!read_profile(policy));
     }
+}
+
+TEST_CASE("profile identifiers retain all OCR fragments and required regions need local evidence") {
+    QTemporaryDir dir;
+    const Path profile(dir.filePath("profile.json").toStdU16String());
+    write_text(
+        profile,
+        R"({"version":1,"country":"MX","prefixes":["TEAM_"],"textRegions":[[0,50,100,50]]})");
+    auto options = read_profile(profile);
+    CHECK(options && options->text_regions.size() == 1);
+    TestOcr ocr;
+    Image image(200, 100, white);
+    for (const auto &[left, right, kind] :
+         {std::tuple{"XAXX01", "0101000", SecretKind::kRfc},
+          std::tuple{"ZEXX010101", "HDFXXXA0", SecretKind::kCurp},
+          std::tuple{"TE", "AM_1234", SecretKind::kTeamIdentifier}}) {
+        auto first = word(left), second = word(right);
+        first.box = {10, 10, 44, 15};
+        second.box = {56, 10, 60, 15};
+        ocr.result.words = {first, second};
+        auto seen = detect_secrets(ocr.result, options->detector);
+        CHECK(std::ranges::any_of(seen, [&](const Finding &hit) {
+            return hit.kind == kind && hit.box.x == 10 && hit.box.right() == 116;
+        }));
+    }
+    CHECK(!detect_with_ocr(image, ocr, *options));
+    ocr.result.words.push_back(word("footer", 4));
+    CHECK(detect_with_ocr(image, ocr, *options));
+}
+
+TEST_CASE("repeated passes over a single word cannot certify a text screenshot") {
+    TestOcr ocr;
+    ocr.result.words = {word("caption")};
+    Image image(160, 80, white);
+    PipelineOptions options;
+    options.require_text = true;
+    auto missed = detect_with_ocr(image, ocr, options);
+    CHECK(!missed && missed.error().code == ErrorCode::kIndeterminate);
+    options.min_text_words = 1;
+    CHECK(detect_with_ocr(image, ocr, options));
 }
 
 TEST_CASE("QR and Code 128 are fully masked and no longer decode on a second scan") {
@@ -202,6 +289,53 @@ TEST_CASE("clipboard observation retries OCR errors and discards obsolete previe
     CHECK(!*watcher.poll_once());
 }
 
+TEST_CASE("sequence-free clipboard sampling discards a stale preview") {
+    auto clipboard = std::make_unique<TestClipboard>();
+    auto *state = clipboard.get();
+    state->sequence = 0;
+    TestOcr ocr;
+    ocr.read = [&](const Image &) -> Result<OcrResult> {
+        state->current = black;
+        return OcrResult{};
+    };
+    WatchOptions opts;
+    opts.pipeline.ocr.upscale_factor = 1;
+    int previews = 0;
+    opts.on_review_ready = [&](const Image &, const PipelineResult &) {
+        ++previews;
+        return false;
+    };
+    ClipboardWatcher watcher(std::move(clipboard), ocr, opts);
+    auto stale = watcher.poll_once();
+    CHECK(stale && !*stale && previews == 0);
+    CHECK(watcher.poll_once() && previews == 1);
+}
+
+TEST_CASE("audit sessions retain their open destination and published outputs stay private") {
+    QTemporaryDir dir;
+    const Path root(dir.path().toStdU16String());
+    const auto path = root / "events.jsonl";
+    AuditLog log;
+    CHECK(log.open(path));
+    CHECK(log.append(AuditRecord{}));
+    std::error_code ec;
+    std::filesystem::rename(path, root / "first.log", ec);
+#ifdef _WIN32
+    CHECK(ec);
+#else
+    CHECK(!ec);
+    write_text(path, "different destination");
+    CHECK(log.append(AuditRecord{}));
+    CHECK(QFileInfo(qpath(path)).size() == 21);
+    const auto output = root / "private.png";
+    write_text(output, "old");
+    using P = std::filesystem::perms;
+    std::filesystem::permissions(output, P::owner_read);
+    CHECK(Image(8, 8, white).save_file(output));
+    CHECK((std::filesystem::status(output).permissions() & P::mask) == P::owner_read);
+#endif
+}
+
 TEST_CASE("PDF rebuild preserves both page geometries and discards text and source metadata") {
     QTemporaryDir dir;
     const auto root = Path(dir.path().toStdU16String());
@@ -231,6 +365,11 @@ TEST_CASE("PDF rebuild preserves both page geometries and discards text and sour
     }
     const auto previous = read_bytes(output, 1024 * 1024);
     CHECK(previous);
+    auto expired = options;
+    expired.ocr.deadline = std::chrono::steady_clock::now();
+    auto timeout = redact_pdf(original, output, ocr, expired);
+    CHECK(!timeout && timeout.error().code == ErrorCode::kIndeterminate);
+    CHECK(*read_bytes(output, 1024 * 1024) == *previous);
     int page = 0;
     ocr.read = [&](const Image &) -> Result<OcrResult> {
         if (++page == 2)

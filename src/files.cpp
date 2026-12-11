@@ -5,6 +5,13 @@
 #include <fstream>
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <cerrno>
+#include <sys/stat.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <sys/acl.h>
+#endif
 #endif
 
 namespace secretsimage {
@@ -64,7 +71,8 @@ Result<void> StagedOutput::open() {
     if (!directory_->isValid())
         return failure(ErrorCode::kIoError, "cannot create private output staging directory");
     file_.setFileName(directory_->filePath("content"));
-    if (!file_.open(QIODevice::WriteOnly | QIODevice::NewOnly))
+    if (!file_.open(QIODevice::WriteOnly | QIODevice::NewOnly,
+                    QFileDevice::ReadOwner | QFileDevice::WriteOwner))
         return failure(ErrorCode::kIoError, "cannot create output staging file");
     return {};
 }
@@ -78,6 +86,30 @@ Result<void> StagedOutput::commit() {
     if (!file_.flush() || file_.error() != QFileDevice::NoError)
         return failure(ErrorCode::kIoError, "failed to flush staged output");
     const Path source(file_.fileName().toStdU16String());
+#ifndef _WIN32
+    struct stat existing{};
+    mode_t permissions = S_IRUSR | S_IWUSR;
+    if (::lstat(destination_.c_str(), &existing) == 0) {
+        if (!S_ISREG(existing.st_mode) || existing.st_uid != ::geteuid())
+            return failure(ErrorCode::kIoError,
+                           "cannot replace another owner's or non-regular file");
+        permissions &= existing.st_mode;
+    } else if (errno != ENOENT) {
+        return failure(ErrorCode::kIoError, "cannot verify destination permissions");
+    }
+#ifdef __APPLE__
+    acl_t empty_acl = acl_init(0);
+    if (!empty_acl)
+        return failure(ErrorCode::kIoError, "cannot allocate an output ACL");
+    const bool private_acl =
+        acl_set_fd_np(file_.handle(), empty_acl, ACL_TYPE_EXTENDED) == 0 || errno == ENOTSUP;
+    acl_free(empty_acl);
+    if (!private_acl)
+        return failure(ErrorCode::kIoError, "cannot clear inherited output ACL");
+#endif
+    if (::fchmod(file_.handle(), permissions) != 0)
+        return failure(ErrorCode::kIoError, "cannot preserve output privacy");
+#endif
     file_.close();
 #ifdef _WIN32
     if (!MoveFileExW(source.c_str(), destination_.c_str(),

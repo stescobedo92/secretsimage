@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QFile>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -27,6 +28,20 @@ struct AuditRecord {
     long long elapsed_ms = 0;
     std::vector<Finding> findings;
     std::vector<Box> painted_boxes;
+    std::string approval = "automatic";
+    std::string input_hash_kind = "file_bytes";
+    std::string output_hash_kind = "file_bytes";
+    std::string profile_sha256;
+};
+
+class AuditLog {
+  public:
+    Result<void> open(const std::filesystem::path &path);
+    Result<void> append(const AuditRecord &record);
+    bool is_open() const { return file_.isOpen(); }
+
+  private:
+    QFile file_;
 };
 
 [[nodiscard]] std::string utc_now_iso8601();

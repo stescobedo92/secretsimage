@@ -6,6 +6,17 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-11
+
+### Security
+
+- Bound PNG inflation to the exact scanline geometry and reject multi-picture JPEG inputs. Publication checks verify opaque, canonical image bytes.
+- Pair PEM delimiters by label, reconstruct fragmented regional and team identifiers, and require OCR evidence in configured regions.
+- Update ZXing-C++ to 3.2.2 and send uncertain barcode regions to private review.
+- Isolate PDF parsing and rendering behind memory and document deadlines. Keep prior output intact on failure.
+- Pin open audit descriptors, preserve private file permissions, protect the active profile and log the exact saved-file hash and review decision.
+- Recheck X11 clipboard contents after recognition. Review Git image objects by content and offer an installable pre-push check. The trusted PR workflow reports its verdict on the proposed commit.
+
 ## [0.2.0] - 2026-12-09
 
 ### Added

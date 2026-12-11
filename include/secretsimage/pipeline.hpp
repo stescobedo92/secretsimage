@@ -17,6 +17,10 @@ struct PipelineOptions {
     RedactionOptions redaction;
     OcrOptions ocr;
     bool require_text = false;
+    // Expected OCR areas in whole percentages of the image (x, y, width, height).
+    std::vector<Box> text_regions;
+    std::string profile_sha256;
+    std::size_t min_text_words = 2;
 };
 
 Result<PipelineOptions> read_profile(const std::filesystem::path &path);
@@ -25,6 +29,7 @@ struct PipelineResult {
     std::vector<Finding> findings;
     std::vector<Box> painted_boxes;
     long long elapsed_ms = 0;
+    std::string input_raster_sha256;
     [[nodiscard]] bool has_secrets() const noexcept { return !findings.empty(); }
 };
 
@@ -48,8 +53,9 @@ struct PipelineResult {
 // Same pipeline with caller-provided OCR words. Used by the metrics harness
 // with ground-truth words and by embedders that run their own OCR. Incomplete
 // analysis throws std::runtime_error before changing the image.
-[[nodiscard]] PipelineResult redact_with_words(Image& image, const OcrResult& ocr,
-                                               const PipelineOptions& options = {});
+[[nodiscard]] PipelineResult redact_with_words(Image &image, const OcrResult &ocr,
+                                               const PipelineOptions &options = {},
+                                               bool *needs_review = nullptr);
 
 // File-level convenience used by the CLI and CI mode. When report_path is
 // not empty an audit JSON is written next to the output. The input file is

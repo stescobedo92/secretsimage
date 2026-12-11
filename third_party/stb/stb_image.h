@@ -5283,21 +5283,37 @@ static int stbi__parse_png_file(stbi__png *z, int scan, int req_comp)
          }
 
          case STBI__PNG_TYPE('I','E','N','D'): {
-            stbi__uint32 raw_len, bpl;
+            // Use the exact number of filtered scanline bytes as a hard inflation limit.
+            static const int x0[] = {0,4,0,2,0,1,0}, y0[] = {0,0,4,0,2,0,1};
+            static const int dx[] = {8,8,4,4,2,2,1}, dy[] = {8,8,8,4,4,2,2};
+            size_t raw_len = 0;
+            int pass, decoded;
             if (first) return stbi__err("first not IHDR", "Corrupt PNG");
             if (scan != STBI__SCAN_load) return 1;
-            if (z->idata == NULL) return stbi__err("no IDAT","Corrupt PNG");
-            // initial guess for decoded data size to avoid unnecessary reallocs
-            bpl = (s->img_x * z->depth + 7) / 8; // bytes per line, per component
-            raw_len = bpl * s->img_y * s->img_n /* pixels */ + s->img_y /* filter mode per row */;
-            z->expanded = (stbi_uc *) stbi_zlib_decode_malloc_guesssize_headerflag((char *) z->idata, ioff, raw_len, (int *) &raw_len, !z->is_iphone);
-            if (z->expanded == NULL) return 0; // zlib should set error
+            if (z->idata == NULL) return stbi__err("no IDAT", "Corrupt PNG");
+            for (pass = 0; pass < (interlace ? 7 : 1); ++pass) {
+               size_t w = s->img_x, h = s->img_y, row;
+               if (interlace) {
+                  if (w <= (size_t)x0[pass] || h <= (size_t)y0[pass]) continue;
+                  w = (w - x0[pass] + dx[pass] - 1) / dx[pass];
+                  h = (h - y0[pass] + dy[pass] - 1) / dy[pass];
+               }
+               row = (w * s->img_n * z->depth + 7) / 8 + 1;
+               if (h > (INT_MAX - raw_len) / row) return stbi__err("PNG size limit", "PNG too large");
+               raw_len += row * h;
+            }
+            z->expanded = (stbi_uc *)stbi__malloc(raw_len);
+            if (!z->expanded) return stbi__err("outofmem", "Out of memory");
+            decoded = z->is_iphone
+               ? stbi_zlib_decode_noheader_buffer((char *)z->expanded, (int)raw_len, (char *)z->idata, ioff)
+               : stbi_zlib_decode_buffer((char *)z->expanded, (int)raw_len, (char *)z->idata, ioff);
+            if (decoded != (int)raw_len) return stbi__err("PNG scanline length", "Invalid PNG scanlines");
             STBI_FREE(z->idata); z->idata = NULL;
             if ((req_comp == s->img_n+1 && req_comp != 3 && !pal_img_n) || has_trans)
                s->img_out_n = s->img_n+1;
             else
                s->img_out_n = s->img_n;
-            if (!stbi__create_png_image(z, z->expanded, raw_len, s->img_out_n, z->depth, color, interlace)) return 0;
+            if (!stbi__create_png_image(z, z->expanded, (stbi__uint32)raw_len, s->img_out_n, z->depth, color, interlace)) return 0;
             if (has_trans) {
                if (z->depth == 16) {
                   if (!stbi__compute_transparency16(z, tc16, s->img_out_n)) return 0;

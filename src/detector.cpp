@@ -451,11 +451,10 @@ void scan_validated_patterns(const LineWords& line, const DetectorConfig& config
             return high_entropy_acceptable(text, config);
         });
     }
+    static const std::regex rfc(
+        R"(\b(?:[A-Z&]|\xC3\x91){3,4}[0-9]{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])[A-Z0-9]{3}\b)");
+    static const std::regex curp(R"(\b[A-Z][AEIOUX][A-Z]{2}[0-9]{6}[HM][A-Z]{5}[A-Z0-9][0-9]\b)");
     if (config.mexico) {
-        static const std::regex rfc(
-            R"(\b(?:[A-Z&]|\xC3\x91){3,4}[0-9]{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])[A-Z0-9]{3}\b)");
-        static const std::regex curp(
-            R"(\b[A-Z][AEIOUX][A-Z]{2}[0-9]{6}[HM][A-Z]{5}[A-Z0-9][0-9]\b)");
         static const std::regex clabe(R"(\b[0-9](?:[ -]?[0-9]){17}\b)");
         scan(rfc, SecretKind::kRfc, [](auto) { return true; });
         scan(curp, SecretKind::kCurp, [](auto) { return true; });
@@ -484,6 +483,53 @@ void scan_validated_patterns(const LineWords& line, const DetectorConfig& config
                 ++end;
             if (end > pos + prefix.size())
                 out.push_back({SecretKind::kTeamIdentifier, pos, end});
+        }
+    }
+    // OCR can split one identifier into several boxes. Retain the original offsets
+    // and only join neighbouring words on the same line at character-sized gaps.
+    if (config.mexico || !config.identifier_prefixes.empty()) {
+        for (std::size_t i = 0; i < line.spans.size(); ++i) {
+            const auto start = std::get<0>(line.spans[i]);
+            std::string token;
+            for (std::size_t j = i; j < line.spans.size(); ++j) {
+                const auto &[begin, end, box] = line.spans[j];
+                if (j != i) {
+                    const auto &previous = std::get<2>(line.spans[j - 1]);
+                    if (box.x - previous.right() >
+                        std::max(2, std::min(previous.height, box.height) / 2))
+                        break;
+                }
+                if (end - begin > 128 - token.size())
+                    break;
+                const auto fragment = std::string_view(line.text).substr(begin, end - begin);
+                if (!std::ranges::all_of(fragment, [](unsigned char c) {
+                        return std::isalnum(c) || c >= 128 || c == '&' || c == '-' || c == '_';
+                    }))
+                    break;
+                token.append(fragment);
+                if (config.mexico && ((token.size() >= 12 && token.size() <= 17) || token.size() == 18)) {
+                    // OCR commonly swaps O/0 and I/1. Only normalize positions where
+                    // the regional grammar requires a decimal digit, keeping all source boxes.
+                    const auto digit = [](char c) {
+                        if (c == 'O' || c == 'o') return '0';
+                        if (c == 'I' || c == 'l') return '1';
+                        return c;
+                    };
+                    auto candidate = token;
+                    const bool is_curp = token.size() == 18;
+                    const auto date = is_curp ? std::size_t{4} : token.size() - 9;
+                    std::transform(candidate.begin() + date, candidate.begin() + date + 6,
+                                   candidate.begin() + date, digit);
+                    if (is_curp) candidate.back() = digit(candidate.back());
+                    if (std::regex_match(candidate, is_curp ? curp : rfc))
+                        out.push_back({is_curp ? SecretKind::kCurp : SecretKind::kRfc, start, end});
+                }
+                if (i == j) continue;
+                if (std::ranges::any_of(config.identifier_prefixes, [&](const std::string &prefix) {
+                        return token.size() > prefix.size() && token.starts_with(prefix);
+                    }))
+                    out.push_back({SecretKind::kTeamIdentifier, start, end});
+            }
         }
     }
     scan_spaced_tokens(line, out);
@@ -642,39 +688,62 @@ void scan_line_patterns(const LineWords& line, const DetectorConfig& config,
     scan_compact_patterns(line, out);
 }
 
-}  // namespace
+struct PemMarker {
+    std::string direction, label;
+    Box box;
+};
 
-std::vector<Finding> detect_secrets(const OcrResult& ocr, const DetectorConfig& config) {
-    const std::vector<LineWords> lines = build_lines(ocr, config.min_word_confidence);
-    std::vector<Finding> findings;
+const std::regex
+    pem_boundary(R"(^\s*(?:-\s*){5}(BEGIN|END)\s+((?:[A-Z0-9]+[ -])*PRIVATE KEY)\s*(?:-\s*){5}$)");
+
+void detect_lines(const OcrResult &ocr, const DetectorConfig &config,
+                  const std::vector<LineWords> &lines, const std::vector<PemMarker> &confirmed,
+                  std::vector<Finding> &findings) {
     std::vector<Candidate> candidates;
     std::optional<std::size_t> pem_start;
+    std::string pem_label;
     for (const LineWords& line : lines) {
-        if (line.text.size() > 4096 || line.spans.size() > 512)
-            throw std::length_error("OCR line exceeds analysis budget");
         const bool key_line = contains_icase(line.text, "PRIVATE KEY");
-        const bool begins = key_line && contains_icase(line.text, "BEGIN");
-        const bool ends = key_line && contains_icase(line.text, "END");
-        if (begins && !pem_start)
+        const bool boundary_hint =
+            key_line && (contains_icase(line.text, "BEGIN") || contains_icase(line.text, "END"));
+        std::smatch match;
+        const Box bounds = box_for_span(line, 0, line.text.size());
+        bool exact = boundary_hint && std::regex_match(line.text, match, pem_boundary);
+        std::string normalized;
+        // Tesseract can read a delimiter dash as '='. Only accept that spelling
+        // if an exact reading corroborates the delimiter in the same location.
+        if (boundary_hint && !exact && line.text.find('=') != std::string::npos) {
+            normalized = line.text;
+            std::replace(normalized.begin(), normalized.end(), '=', '-');
+            if (std::regex_match(normalized, match, pem_boundary))
+                exact = std::ranges::any_of(confirmed, [&](const PemMarker &other) {
+                    return other.direction == match[1].str() && other.label == match[2].str() &&
+                           boxes_overlap(other.box, bounds) &&
+                           std::abs(other.box.x - bounds.x) <= bounds.height &&
+                           std::abs(other.box.y - bounds.y) <= bounds.height / 2;
+                });
+        }
+        const bool opens = exact && match[1] == "BEGIN";
+        const bool closes = exact && match[1] == "END";
+        if (boundary_hint && ((!exact) || (opens && pem_start) ||
+                              (closes && (!pem_start || match[2].str() != pem_label)))) {
+            findings.push_back({SecretKind::kIncompletePrivateKey, bounds, line.text.size()});
+            continue;
+        }
+        if (opens) {
             pem_start = findings.size();
-        if (pem_start || ends) {
-            const auto kind =
-                pem_start ? SecretKind::kPrivateKey : SecretKind::kIncompletePrivateKey;
-            const Box bounds = box_for_span(line, 0, line.text.size());
-            if (!pem_start || *pem_start == findings.size()) {
-                findings.push_back({kind, bounds, line.text.size()});
-            } else {
-                auto &block = findings[*pem_start];
-                block.box = box_union(block.box, bounds);
-                block.matched_length += line.text.size();
-            }
-            if (pem_start && ocr.image_width > 0) {
-                // OCR can omit a complete body line or the end of its encoded text.
-                auto &block = findings[*pem_start];
+            pem_label = match[2].str();
+            findings.push_back({SecretKind::kPrivateKey, {}, 0});
+        }
+        if (pem_start) {
+            auto &block = findings[*pem_start];
+            block.box = box_union(block.box, bounds);
+            block.matched_length += line.text.size();
+            if (ocr.image_width > 0) {
                 block.box.x = 0;
                 block.box.width = ocr.image_width;
             }
-            if (ends)
+            if (closes)
                 pem_start.reset();
             continue;
         }
@@ -691,7 +760,35 @@ std::vector<Finding> detect_secrets(const OcrResult& ocr, const DetectorConfig& 
     }
     if (pem_start)
         findings[*pem_start].kind = SecretKind::kIncompletePrivateKey;
+}
+
+} // namespace
+
+std::vector<Finding> detect_ocr_passes(std::span<const OcrResult> passes,
+                                       const DetectorConfig &config) {
+    std::vector<std::vector<LineWords>> lines;
+    std::vector<PemMarker> confirmed;
+    for (const auto &ocr : passes) {
+        lines.push_back(build_lines(ocr, config.min_word_confidence));
+        for (const auto &line : lines.back()) {
+            if (line.text.size() > 4096 || line.spans.size() > 512)
+                throw std::length_error("OCR line exceeds analysis budget");
+            if (!contains_icase(line.text, "PRIVATE KEY"))
+                continue;
+            std::smatch match;
+            if (std::regex_match(line.text, match, pem_boundary))
+                confirmed.push_back(
+                    {match[1].str(), match[2].str(), box_for_span(line, 0, line.text.size())});
+        }
+    }
+    std::vector<Finding> findings;
+    for (std::size_t i = 0; i < passes.size(); ++i)
+        detect_lines(passes[i], config, lines[i], confirmed, findings);
     return dedupe_findings(std::move(findings));
+}
+
+std::vector<Finding> detect_secrets(const OcrResult &ocr, const DetectorConfig &config) {
+    return detect_ocr_passes(std::span(&ocr, 1), config);
 }
 
 std::vector<Finding> dedupe_findings(std::vector<Finding> findings) {
@@ -707,6 +804,7 @@ std::vector<Finding> dedupe_findings(std::vector<Finding> findings) {
         const auto contained = [&](const Finding &other) {
             return (other.kind == finding.kind ||
                     (finding.kind != SecretKind::kIncompletePrivateKey &&
+                     finding.kind != SecretKind::kUncertainBarcode &&
                      finding.kind != SecretKind::kQrCode &&
                      finding.kind != SecretKind::kBarcode)) &&
                    other.box.x <= finding.box.x && other.box.y <= finding.box.y &&

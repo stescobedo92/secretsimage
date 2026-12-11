@@ -6,8 +6,10 @@
 #include <fstream>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 
 #include "secretsimage/files.hpp"
+#include "secretsimage/sha256.hpp"
 #include "stb_image.h"
 #include "stb_image_write.h"
 
@@ -15,26 +17,80 @@ namespace secretsimage {
 namespace {
 
 constexpr std::size_t kChannels = 4;
-// APNG is also a valid PNG. Identify animation chunks before handing a single
-// raster to either the detector or the publisher.
-bool static_png(std::span<const std::uint8_t> bytes) {
-    if (bytes.size() < 8 || std::memcmp(bytes.data(), "\x89PNG\r\n\x1a\n", 8) != 0)
-        return true;
+using Bytes = std::span<const std::uint8_t>;
+
+bool starts_with(Bytes bytes, std::string_view value) {
+    return bytes.size() >= value.size() &&
+           std::memcmp(bytes.data(), value.data(), value.size()) == 0;
+}
+
+// Indicate whether every part of the original is represented by the decoded pixels.
+Result<bool> inspect_png(Bytes bytes) {
+    bool visible_only = true;
     for (std::size_t pos = 8; bytes.size() - pos >= 12;) {
         std::size_t length = 0;
         for (unsigned i = 0; i < 4; ++i)
             length = (length << 8) | bytes[pos + i];
         if (length > bytes.size() - pos - 12)
-            return false;
-        const auto *type = bytes.data() + pos + 4;
-        if (std::memcmp(type, "acTL", 4) == 0 || std::memcmp(type, "fcTL", 4) == 0 ||
-            std::memcmp(type, "fdAT", 4) == 0)
-            return false;
-        if (std::memcmp(type, "IEND", 4) == 0)
-            return length == 0;
+            break;
+        const std::string_view type(reinterpret_cast<const char *>(bytes.data() + pos + 4), 4);
         pos += length + 12;
+        if (type == "acTL" || type == "fcTL" || type == "fdAT")
+            return failure(ErrorCode::kIndeterminate, "animated PNG requires review");
+        if (type == "IEND") {
+            if (length == 0 && pos == bytes.size())
+                return visible_only;
+            break;
+        }
+        if (type != "IHDR" && type != "IDAT" && type != "PLTE" && type != "tRNS")
+            visible_only = false;
     }
-    return false;
+    return failure(ErrorCode::kDecodeError, "incomplete PNG or extra data after the image");
+}
+
+Result<bool> inspect_jpeg(Bytes bytes) {
+    bool entropy = false, visible_only = true;
+    std::size_t pos = 2;
+    while (pos < bytes.size()) {
+        if (entropy) {
+            while (pos < bytes.size() && bytes[pos] != 0xff)
+                ++pos;
+        }
+        if (pos == bytes.size() || bytes[pos] != 0xff)
+            break;
+        while (pos < bytes.size() && bytes[pos] == 0xff)
+            ++pos;
+        if (pos == bytes.size())
+            break;
+        const auto marker = bytes[pos++];
+        if (entropy && (marker == 0 || (marker >= 0xd0 && marker <= 0xd7)))
+            continue;
+        entropy = false;
+        if (marker == 0xd9) {
+            if (pos == bytes.size())
+                return visible_only;
+            return failure(ErrorCode::kIndeterminate, "extra data after the JPEG image");
+        }
+        if (marker == 1)
+            continue;
+        if (marker == 0 || (marker >= 0xd0 && marker <= 0xd8) || bytes.size() - pos < 2)
+            break;
+        const auto length = static_cast<std::size_t>(bytes[pos] * 256 + bytes[pos + 1]);
+        if (length < 2 || length > bytes.size() - pos)
+            break;
+        const auto segment = bytes.subspan(pos + 2, length - 2);
+        if (marker == 0xe2 && starts_with(segment, std::string_view("MPF\0", 4)))
+            return failure(ErrorCode::kIndeterminate, "multi-picture JPEG requires review");
+        if (marker == 0xfe || (marker >= 0xe0 && marker <= 0xef)) {
+            const bool simple_jfif = marker == 0xe0 && segment.size() == 14 &&
+                                     starts_with(segment, std::string_view("JFIF\0", 5)) &&
+                                     segment[12] == 0 && segment[13] == 0;
+            visible_only &= simple_jfif;
+        }
+        pos += length;
+        entropy = marker == 0xda;
+    }
+    return failure(ErrorCode::kDecodeError, "incomplete JPEG container");
 }
 
 Result<Image> image_from_stb(unsigned char* decoded, int width, int height) {
@@ -86,22 +142,30 @@ Image::Image(int width, int height, Color fill) : width_(width), height_(height)
     }
 }
 
-Result<Image> Image::load_file(const std::filesystem::path& path) {
+Result<Image> Image::load_file(const std::filesystem::path &path,
+                               OriginalImageInspection *inspection) {
     auto bytes = read_bytes(path, max_encoded_bytes);
     if (!bytes)
         return std::unexpected(bytes.error());
-    return decode(*bytes);
+    return decode(*bytes, inspection);
 }
 
-Result<Image> Image::decode(std::span<const std::uint8_t> encoded) {
+Result<Image> Image::decode(std::span<const std::uint8_t> encoded,
+                            OriginalImageInspection *inspection) {
     if (encoded.empty() || encoded.size() > max_encoded_bytes) {
         return failure(ErrorCode::kDecodeError, "encoded image data is empty or too large");
     }
     int width = 0;
     int height = 0;
     int channels = 0;
-    if (!static_png(encoded) ||
-        !stbi_info_from_memory(encoded.data(), static_cast<int>(encoded.size()), &width, &height,
+    const bool png = starts_with(encoded, "\x89PNG\r\n\x1a\n");
+    const bool jpeg = starts_with(encoded, "\xff\xd8");
+    auto inspected = png    ? inspect_png(encoded)
+                     : jpeg ? inspect_jpeg(encoded)
+                            : Result<bool>{false};
+    if (!inspected)
+        return std::unexpected(inspected.error());
+    if (!stbi_info_from_memory(encoded.data(), static_cast<int>(encoded.size()), &width, &height,
                                &channels) ||
         !valid_size(width, height)) {
         return failure(ErrorCode::kDecodeError,
@@ -110,7 +174,22 @@ Result<Image> Image::decode(std::span<const std::uint8_t> encoded) {
     unsigned char* decoded =
         stbi_load_from_memory(encoded.data(), static_cast<int>(encoded.size()), &width, &height,
                               &channels, static_cast<int>(kChannels));
-    return image_from_stb(decoded, width, height);
+    auto image = image_from_stb(decoded, width, height);
+    if (!image || !inspection)
+        return image;
+    inspection->complete = *inspected;
+    if (inspection->require_canonical || (!png && !jpeg)) {
+        // Re-encoding an opaque lossless image proves the published bytes contain only
+        // the approved raster. JPEG encoding is lossy and cannot establish that property.
+        inspection->complete = false;
+        if (!jpeg) {
+            auto canonical = image->encode(png ? ImageFormat::kPng : ImageFormat::kBmp);
+            inspection->complete = canonical && std::ranges::equal(*canonical, encoded);
+        }
+    }
+    for (std::size_t i = 3; inspection->complete && i < image->pixels().size(); i += 4)
+        inspection->complete = image->pixels()[i] == 255;
+    return image;
 }
 
 Result<std::vector<std::uint8_t>> Image::encode(ImageFormat format, int jpeg_quality) const {
@@ -142,7 +221,8 @@ Result<std::vector<std::uint8_t>> Image::encode(ImageFormat format, int jpeg_qua
     return out;
 }
 
-Result<void> Image::save_file(const std::filesystem::path& path, int jpeg_quality) const {
+Result<void> Image::save_file(const std::filesystem::path &path, int jpeg_quality,
+                              std::string *written_sha256) const {
     auto encoded = encode(format_from_extension(path), jpeg_quality);
     if (!encoded) return std::unexpected(encoded.error());
 
@@ -151,7 +231,10 @@ Result<void> Image::save_file(const std::filesystem::path& path, int jpeg_qualit
         return opened;
     if (auto written = output.write(*encoded); !written)
         return written;
-    return output.commit();
+    auto published = output.commit();
+    if (published && written_sha256)
+        *written_sha256 = sha256_hex(*encoded);
+    return published;
 }
 
 void Image::flatten_on_white() noexcept {

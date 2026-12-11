@@ -33,6 +33,10 @@ ClipboardWatcher::ClipboardWatcher(std::unique_ptr<IClipboard> clipboard, IOcrEn
 void ClipboardWatcher::stop() noexcept { stop_requested_.store(true, std::memory_order_relaxed); }
 
 Result<bool> ClipboardWatcher::poll_once() {
+    if (!options_.audit_log_path.empty() && !audit_.is_open()) {
+        if (auto opened = audit_.open(options_.audit_log_path); !opened)
+            return std::unexpected(opened.error());
+    }
     clipboard_->pump_events();
     const std::uint64_t sequence = clipboard_->change_sequence();
     if (sequence != 0) {
@@ -62,6 +66,15 @@ Result<bool> ClipboardWatcher::poll_once() {
         return std::unexpected(result.error()); // transient failures remain eligible
     if (sequence != 0 && clipboard_->change_sequence() != sequence)
         return false;
+    if (sequence == 0) {
+        auto current = clipboard_->read_image();
+        if (!current)
+            return std::unexpected(current.error());
+        if (!*current || (*current)->width() != width || (*current)->height() != height ||
+            sha256_hex((*current)->pixels()) != fingerprint)
+            return false;
+    }
+    result->input_raster_sha256 = fingerprint;
     last_seen_sha256_ = fingerprint;
     last_sequence_ = sequence;
     have_sequence_ = true;
@@ -81,12 +94,15 @@ Result<bool> ClipboardWatcher::poll_once() {
         record.foreground_app = app.process_name;
         record.image_width = width;
         record.image_height = height;
+        record.approval = "reviewed";
+        record.profile_sha256 = options_.pipeline.profile_sha256;
+        record.input_hash_kind = record.output_hash_kind = "rgba8";
         record.input_sha256 = input_hash;
         record.output_sha256 = last_written_sha256_;
         record.elapsed_ms = result->elapsed_ms;
         record.findings = result->findings;
         record.painted_boxes = result->painted_boxes;
-        if (auto audit = append_audit_json_line(options_.audit_log_path, record); !audit)
+        if (auto audit = audit_.append(record); !audit)
             return std::unexpected(audit.error());
     }
     if (options_.on_event) {

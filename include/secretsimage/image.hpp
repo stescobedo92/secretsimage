@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "secretsimage/error.hpp"
@@ -12,6 +13,11 @@
 namespace secretsimage {
 
 enum class ImageFormat { kPng, kJpeg, kBmp };
+
+struct OriginalImageInspection {
+    bool require_canonical = false;
+    bool complete = false;
+};
 
 // In-memory RGBA8 image, row-major, top row first, tightly packed
 // (stride == width * 4). Decoding drops all container metadata (EXIF, text
@@ -29,13 +35,15 @@ class Image {
     Image() = default;
     Image(int width, int height, Color fill = Color{0, 0, 0, 255});
 
-    [[nodiscard]] static Result<Image> load_file(const std::filesystem::path& path);
-    [[nodiscard]] static Result<Image> decode(std::span<const std::uint8_t> encoded);
+    [[nodiscard]] static Result<Image> load_file(const std::filesystem::path &path,
+                                                 OriginalImageInspection *inspection = nullptr);
+    [[nodiscard]] static Result<Image> decode(std::span<const std::uint8_t> encoded,
+                                              OriginalImageInspection *inspection = nullptr);
 
     [[nodiscard]] Result<std::vector<std::uint8_t>> encode(ImageFormat format,
                                                            int jpeg_quality = 90) const;
-    [[nodiscard]] Result<void> save_file(const std::filesystem::path& path,
-                                         int jpeg_quality = 90) const;
+    [[nodiscard]] Result<void> save_file(const std::filesystem::path &path, int jpeg_quality = 90,
+                                         std::string *written_sha256 = nullptr) const;
 
     [[nodiscard]] int width() const noexcept { return width_; }
     [[nodiscard]] int height() const noexcept { return height_; }

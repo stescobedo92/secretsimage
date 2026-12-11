@@ -60,6 +60,7 @@ struct WatchOptions {
     // Invoked with a human readable status line (counts and kinds only,
     // never secret text). Return false to stop watching.
     std::function<bool(const std::string&)> on_event;
+    std::filesystem::path profile_path;
 };
 
 // Observes external images and offers a private, sanitized preview. Passive
@@ -81,6 +82,7 @@ class ClipboardWatcher {
     std::unique_ptr<IClipboard> clipboard_;
     IOcrEngine& ocr_engine_;
     WatchOptions options_;
+    AuditLog audit_;
     std::uint64_t last_sequence_ = 0;
     bool have_sequence_ = false;
     std::string last_written_sha256_;

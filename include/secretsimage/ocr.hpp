@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -39,6 +40,7 @@ struct OcrOptions {
     // engines read best. The image is upscaled by this factor before OCR
     // and word boxes are scaled back. 1 disables upscaling.
     int upscale_factor = 2;
+    std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
 };
 
 class IOcrEngine {

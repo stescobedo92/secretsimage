@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 # Single source of truth for the Semantic Version. The release workflow
 # verifies that the pushed tag (vMAJOR.MINOR.PATCH) matches this value.
 project(secretsimage
-    VERSION 0.2.0
+    VERSION 0.2.1
     DESCRIPTION "Automatic redaction of secrets and personal data in screenshots"
     LANGUAGES C CXX)
 
@@ -57,7 +57,7 @@ include(FetchContent)
 set(ZXING_WRITERS OFF)
 set(ZXING_READERS ON)
 FetchContent_Declare(zxing_local URL "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zxing-readers.tar.gz"
-    URL_HASH SHA256=86040a8278fa462ca8202f27e00d9c6b039ab7c593fee39df63e266388eeaf62 SOURCE_SUBDIR core)
+    URL_HASH SHA256=55e476580d56bd2ee99f50000f1f63074710a2259d2eacca215ac538bcd0d279 SOURCE_SUBDIR core)
 FetchContent_MakeAvailable(zxing_local)
 
 add_library(secretsimage_core

@@ -27,6 +27,12 @@ def main():
     for name in ("LICENSE", "README.md", "CHANGELOG.md", "SECURITY.md"):
         shutil.copy2(name, stage)
     shutil.copytree("docs", stage / "docs")
+    (stage / "tools").mkdir()
+    for helper in ("scan_pr.py", "install_image_hook.py"):
+        shutil.copy2(Path("tools") / helper, stage / "tools" / helper)
+    shutil.copy2(".secretsimage.json", stage)
+    shutil.copytree(".github/profiles", stage / ".github/profiles")
+    shutil.copy2(".github/image-review.json", stage / ".github/image-review.json")
     notices = stage / "licenses"
     notices.mkdir()
     for name in ("README.md", "stb-LICENSE", "ZXing-LICENSE", "qhotkey/LICENSE", "qt-LGPL-3.0.txt", "qt-GPL-exception.txt"):

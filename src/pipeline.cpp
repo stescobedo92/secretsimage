@@ -23,12 +23,16 @@ Result<std::vector<Finding>> machine_codes(const Image &image) {
     std::vector<Finding> findings;
     ZXing::ImageView view(image.pixels().data(), image.width(), image.height(),
                           ZXing::ImageFormat::RGBA);
-    auto codes = ZXing::ReadBarcodes(view, ZXing::ReaderOptions().setMaxNumberOfSymbols(255));
+    ZXing::Barcodes codes;
+    try {
+        codes = ZXing::ReadBarcodes(
+            view, ZXing::ReaderOptions().setReturnErrors(true).setMaxNumberOfSymbols(255));
+    } catch (const std::exception &) {
+        return failure(ErrorCode::kIndeterminate, "barcode analysis could not finish");
+    }
     if (codes.size() >= 255)
         return failure(ErrorCode::kIndeterminate, "barcode budget exhausted");
     for (const auto &code : codes) {
-        if (!code.isValid())
-            continue;
         int left = image.width(), top = image.height(), right = 0, bottom = 0;
         for (const auto &point : code.position()) {
             left = std::min(left, point.x);
@@ -38,14 +42,20 @@ Result<std::vector<Finding>> machine_codes(const Image &image) {
         }
         const auto kind = code.symbology() == ZXing::BarcodeFormat::QRCode ? SecretKind::kQrCode
                                                                            : SecretKind::kBarcode;
-        findings.push_back({kind, {left, top, right - left + 1, bottom - top + 1}, 0});
+        if (right <= left || bottom < top || left < 0 || top < 0 || right > image.width() ||
+            bottom > image.height())
+            return failure(ErrorCode::kIndeterminate, "unknown barcode position");
+        findings.push_back({code.isValid() && !code.error() ? kind : SecretKind::kUncertainBarcode,
+                            {left, top, right - left + 1, bottom - top + 1},
+                            0});
     }
     return findings;
 }
 
 }  // namespace
 
-PipelineResult redact_with_words(Image& image, const OcrResult& ocr, const PipelineOptions& options) {
+PipelineResult redact_with_words(Image &image, const OcrResult &ocr, const PipelineOptions &options,
+                                 bool *needs_review) {
     // Embedders that supply their own words use the same policy and barcode
     // checks as file, PDF and clipboard callers.
     class SuppliedWords final : public IOcrEngine {
@@ -59,7 +69,7 @@ PipelineResult redact_with_words(Image& image, const OcrResult& ocr, const Pipel
     } engine(ocr);
     auto single = options;
     single.ocr.upscale_factor = 1;
-    auto result = redact_with_ocr(image, engine, single);
+    auto result = redact_with_ocr(image, engine, single, needs_review);
     if (!result)
         throw std::runtime_error(result.error().message);
     return std::move(*result);
@@ -81,7 +91,9 @@ Result<std::vector<Finding>> detect_with_ocr(const Image &image, IOcrEngine &ocr
     if (!codes)
         return std::unexpected(codes.error());
     std::vector<Finding> merged = std::move(*codes);
-    bool saw_words = false;
+    std::vector<OcrResult> passes;
+    std::size_t most_words_in_one_pass = 0;
+    std::vector<bool> covered(options.text_regions.size());
     for (int scale : scales) {
         OcrOptions ocr_options = options.ocr;
         ocr_options.upscale_factor = scale;
@@ -89,20 +101,38 @@ Result<std::vector<Finding>> detect_with_ocr(const Image &image, IOcrEngine &ocr
         if (!ocr) return std::unexpected(ocr.error());
         ocr->image_width = image.width();
         ocr->image_height = image.height();
-        saw_words = saw_words || !ocr->words.empty();
-        try {
-            auto pass = detect_secrets(*ocr, options.detector);
-            merged.insert(merged.end(), pass.begin(), pass.end());
-        } catch (const std::regex_error &) {
-            return failure(ErrorCode::kIndeterminate, "a detection rule could not complete");
-        } catch (const std::length_error &) {
-            return failure(ErrorCode::kIndeterminate, "analysis budget exceeded");
+        most_words_in_one_pass = std::max(most_words_in_one_pass, ocr->words.size());
+        for (std::size_t i = 0; i < covered.size(); ++i) {
+            const auto &region = options.text_regions[i];
+            covered[i] =
+                covered[i] || std::ranges::any_of(ocr->words, [&](const OcrWord &word) {
+                    const int x = 50 * (2 * word.box.x + word.box.width);
+                    const int y = 50 * (2 * word.box.y + word.box.height);
+                    return x >= region.x * image.width() && x < region.right() * image.width() &&
+                           y >= region.y * image.height() && y < region.bottom() * image.height();
+                });
         }
+        passes.push_back(std::move(*ocr));
     }
+    try {
+        auto detected = detect_ocr_passes(passes, options.detector);
+        merged.insert(merged.end(), detected.begin(), detected.end());
+    } catch (const std::regex_error &) {
+        return failure(ErrorCode::kIndeterminate, "a detection rule could not complete");
+    } catch (const std::length_error &) {
+        return failure(ErrorCode::kIndeterminate, "analysis budget exceeded");
+    }
+    const bool missing_text = (options.require_text && most_words_in_one_pass < options.min_text_words) ||
+                              std::find(covered.begin(), covered.end(), false) != covered.end();
+    const bool uncertain_code = std::ranges::any_of(
+        merged, [](const Finding &hit) { return hit.kind == SecretKind::kUncertainBarcode; });
     if (needs_text_review)
-        *needs_text_review = options.require_text && !saw_words;
-    if (!needs_text_review && options.require_text && !saw_words)
-        return failure(ErrorCode::kIndeterminate, "expected text but OCR recognized no words");
+        *needs_text_review = missing_text || uncertain_code;
+    else if (missing_text || uncertain_code)
+        return failure(ErrorCode::kIndeterminate,
+                       uncertain_code
+                           ? "an uncertain barcode requires review"
+                           : "expected text is missing from the image or a required region");
     if (std::any_of(merged.begin(), merged.end(), [](const Finding &hit) {
             return hit.kind == SecretKind::kIncompletePrivateKey;
         }))
@@ -164,6 +194,7 @@ Result<PipelineResult> redact_file(const std::filesystem::path& input_path,
         record.output_label = output_path.filename().string();
         record.image_width = width;
         record.image_height = height;
+        record.profile_sha256 = options.profile_sha256;
         record.input_sha256 = input_hash;
         record.output_sha256 = sha256_hex(*encoded);
         record.elapsed_ms = result->elapsed_ms;

@@ -250,7 +250,13 @@ Result<OcrResult> TesseractCliOcrEngine::recognize(const Image& image, const Ocr
         "--psm", QString::number(std::clamp(options.page_segmentation_mode, 0, 13)),
         "-l",    QString::fromStdString(options.language),
         "-c",    "tessedit_create_tsv=1"};
-    auto tsv = run_ocr(executable_, args, *encoded, 30000);
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= options.deadline)
+        return failure(ErrorCode::kIndeterminate, "document OCR deadline exceeded");
+    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::min(options.deadline, now + std::chrono::seconds(30)) - now)
+                               .count();
+    auto tsv = run_ocr(executable_, args, *encoded, static_cast<int>(remaining));
     if (!tsv)
         return std::unexpected(tsv.error());
     auto result = parse_tesseract_tsv(*tsv, image.width() * factor, image.height() * factor);
