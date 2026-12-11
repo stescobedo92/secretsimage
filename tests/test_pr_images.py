@@ -11,6 +11,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
+from install_image_hook import install
 from scan_pr import image_signature, markdown, scan_entries
 
 SCANNER = Path(sys.argv.pop(1)).resolve()
@@ -29,19 +30,39 @@ class PullRequestReview(unittest.TestCase):
                     ["git", "-C", directory, "hash-object", "-w", "--stdin"], input=data
                 ).strip()
             image = store((FIXTURES / "qr-demo.png").read_bytes())
+            approved = store((FIXTURES / "reviewed-label").read_bytes())
             original = store(b"unrelated")
             def entry(path, oid, mode=b"100644"):
                 return b":000000 " + mode + b" " + b"0"*40 + b" " + oid + b" A\0" + path + b"\0"
             changes = (entry(b"renamed<sample>.png", image) + entry(b"src/notes.txt", original) +
                        entry(b"another/link.png", original, b"120000") + entry(b"attachment", image))
-            rows = scan_entries(directory, changes, SCANNER)
-            self.assertEqual([row["status"] for row in rows], ["findings", "error", "findings"])
+            changes += entry(b"docs/reviewed-label", approved)
+            rows = scan_entries(directory, changes, SCANNER, ROOT / ".secretsimage.json")
+            self.assertEqual([row["status"] for row in rows], ["findings", "error", "findings", "clean"])
+            self.assertEqual(rows[-1]["file"], "docs/reviewed-label")
             self.assertIn("qr_code", [hit["kind"] for hit in rows[0]["findings"]])
             self.assertEqual(set(rows[0]["findings"][0]), {"kind", "x", "y", "width", "height"})
             report = markdown(rows)
             self.assertIn("&lt;sample&gt;", report)
             self.assertNotIn("DEMO-ONLY", report)
             self.assertIn("No changed images", markdown(scan_entries(directory, b"", SCANNER)))
+
+    def test_installed_pre_push_hook_respects_existing_hooks(self):
+        with TemporaryDirectory() as directory:
+            repo = Path(directory)
+            subprocess.run(["git", "init", "--quiet", str(repo)], check=True)
+            hooks = repo / ".git" / "hooks"
+            subprocess.run(["git", "-C", str(repo), "config", "core.hooksPath", str(hooks)], check=True)
+            hook = hooks / "pre-push"
+            custom = "#!/bin/sh\n# local checks\n"
+            hook.write_text(custom, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                install(repo, SCANNER)
+            self.assertEqual(hook.read_text(encoding="utf-8"), custom)
+            hook.unlink()
+            install(repo, SCANNER)
+            subprocess.run(["git", "-C", str(repo), "hook", "run", "pre-push", "--", "origin"],
+                           input=b"", check=True)
 
     def test_odd_sized_adam7_raster_and_original_policy(self):
         # A standard interlaced, one-bit, all-white 9x7 image exercises all seven passes.
