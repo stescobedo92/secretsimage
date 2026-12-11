@@ -60,6 +60,6 @@ The PR workflow reads proposed objects by hash, identifies image contents as wel
 
     secretsimage scan --canonical --profile .secretsimage.json capture.png
 
-The required GitHub status is named `trusted-image-review`. The report contains file names, categories and coordinates. To enforce it in another repository, require this status from GitHub Actions in protection for its default branch.
+The required GitHub status is named `trusted-image-review`. The report contains file names, categories and coordinates. To enforce it in another repository, require this status from GitHub Actions in the default branch protection. In a public repository, create an active Actions event policy allowing `pull_request_target` for the exact workflow path `.github/workflows/pr-images.yml`. Keep the event restricted for other workflows. [GitHub Actions event policy](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target#default-policy-for-pull_request_target)
 
 Audit logs open once per desktop session. On POSIX select a directory owned by your account that other users cannot write to. Protected files use owner-only permissions and preserve stricter existing owner permissions. Review records identify manual approvals and distinguish file-byte hashes from clipboard pixel hashes. PDF parsing and rendering run in a separate worker with a 1 GiB memory budget, per-read time limits and a five-minute document budget.
