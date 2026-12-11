@@ -6,6 +6,7 @@
 #include <QDir>
 #include <QProcess>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #ifdef _WIN32
@@ -16,6 +17,8 @@
 #include <sys/resource.h>
 #ifdef __APPLE__
 #include <libproc.h>
+#elif defined(__linux__)
+#include <unistd.h>
 #endif
 #endif
 #include <QPainter>
@@ -74,21 +77,35 @@ class PdfRenderer {
         }
     }
 
-    bool within_budget() const {
-#ifdef __APPLE__
-        // Darwin does not enforce RLIMIT_AS. Check the worker's physical footprint.
-        if (child.state() == QProcess::Running) {
-            rusage_info_v2 usage{};
-            if (proc_pid_rusage(static_cast<int>(child.processId()), RUSAGE_INFO_V2,
-                                reinterpret_cast<rusage_info_t *>(&usage)) == 0) {
-                if (usage.ri_phys_footprint > renderer_memory)
-                    return false;
-            } else if (errno != ESRCH) {
-                return false;
-            }
-        }
+    bool within_budget() {
+        const auto now = Clock::now();
+        if (now >= deadline)
+            return false;
+#if defined(__linux__) || defined(__APPLE__)
+        if (child.state() != QProcess::Running || now < next_memory_check)
+            return true;
+        next_memory_check = now + std::chrono::milliseconds(25);
+#ifdef __linux__
+        const auto path = "/proc/" + std::to_string(child.processId()) + "/statm";
+        auto *statm = std::fopen(path.c_str(), "r");
+        if (!statm)
+            return errno == ENOENT || errno == ESRCH;
+        unsigned long long pages = 0, resident = 0;
+        const bool parsed = std::fscanf(statm, "%llu%llu", &pages, &resident) == 2;
+        std::fclose(statm);
+        static const long page_size = sysconf(_SC_PAGESIZE);
+        return parsed && page_size > 0 &&
+               resident <= renderer_memory / static_cast<unsigned long>(page_size);
+#else
+        rusage_info_v2 usage{};
+        if (proc_pid_rusage(static_cast<int>(child.processId()), RUSAGE_INFO_V2,
+                            reinterpret_cast<rusage_info_t *>(&usage)) != 0)
+            return errno == ESRCH;
+        return usage.ri_phys_footprint <= renderer_memory;
 #endif
-        return Clock::now() < deadline;
+#else
+        return true;
+#endif
     }
 
     bool receive(void *destination, std::size_t length) {
@@ -109,6 +126,11 @@ class PdfRenderer {
         }
         return length == 0;
     }
+
+#if defined(__linux__) || defined(__APPLE__)
+  private:
+    Clock::time_point next_memory_check{};
+#endif
 };
 } // namespace
 
@@ -134,9 +156,15 @@ bool limit_pdf_renderer() {
         if (getrlimit(resource, &limit) != 0)
             return false;
         limit.rlim_cur = std::min(limit.rlim_cur, maximum);
+        limit.rlim_max = limit.rlim_cur;
         return setrlimit(resource, &limit) == 0;
     };
-#ifndef __APPLE__
+#ifdef __linux__
+    // PDFium reserves a large inaccessible address range at startup. Limit writable
+    // allocations in the kernel and supervise resident pages from the parent.
+    if (!cap(RLIMIT_DATA, renderer_memory))
+        return false;
+#elif !defined(__APPLE__)
     if (!cap(RLIMIT_AS, renderer_memory))
         return false;
 #endif

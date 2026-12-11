@@ -32,8 +32,18 @@ runs:
       shell: bash
       run: |
         python -m pip install --disable-pip-version-check 'aqtinstall @ git+https://github.com/miurahr/aqtinstall.git@4c759852b1108cc801d8e24979136b895b5155d4'
-        if [[ "$RUNNER_OS" == Windows ]]; then host=windows; arch=win64_msvc2022_64; else host=mac; arch=clang_64; fi
-        python -m aqt install-qt "$host" desktop 6.12.1 "$arch" -O "$RUNNER_TEMP/qt" -m qtpdf --archives qtbase
+        if [[ "$RUNNER_OS" == Windows ]]; then
+          python -m aqt install-qt windows desktop 6.12.1 win64_msvc2022_64 -O "$RUNNER_TEMP/qt" --archives qtbase -m qtpdf@6.140.1
+        else
+          python -m aqt install-qt mac desktop 6.12.1 clang_64 -O "$RUNNER_TEMP/qt" --archives qtbase
+          # The macOS extension's repository metadata lacks a SHA-256 sidecar.
+          # Verify the official universal binary against a pinned digest before extraction.
+          repo=https://download.qt.io/online/qtsdkrepository/mac_x64/extensions/qtpdf/6121/61401/clang_64
+          file=6.12.1-0-202612090532qtpdf-MacOS-MacOS_26-Clang-MacOS-MacOS_26-X86_64-ARM64.7z
+          curl --proto '=https' --proto-redir '=https' --fail --location --retry 3 --output "$RUNNER_TEMP/qtpdf.7z" "$repo/extensions.qtpdf.6121.61401.clang_64/$file"
+          echo "3fa5ae7b7603ff0d7593ff5011bc085f9587f5e49a0b68391d05141bf2bb962a  $RUNNER_TEMP/qtpdf.7z" | shasum -a 256 -c -
+          cmake -E chdir "$RUNNER_TEMP/qt/6.12.1/macos" cmake -E tar xf "$RUNNER_TEMP/qtpdf.7z"
+        fi
         python - <<'PY'
         import os
         from pathlib import Path
