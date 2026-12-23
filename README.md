@@ -86,6 +86,7 @@ The synthetic regression corpus contains 60 screenshots with examples and 20 cle
 - [Test plan](docs/TEST_PLAN.md) — the human review protocol (PR-3), the
   automated matrix (PR-4), and metric definitions.
 - [Security policy](SECURITY.md) — scope, limitations and how to report issues.
+- [Privacy policy](PRIVACY.md) — what is processed and stored, and how to delete it.
 
 ## License
 
